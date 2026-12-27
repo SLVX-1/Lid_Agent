@@ -4,7 +4,6 @@ import QuartzCore
 final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
     weak var controller: AppController!
     private var item: NSStatusItem?
-    private var images: [Agent: NSImage] = [:]
     private var generation: UInt64 = 0
     private var hidden = false, menuOpen = false
     private var pendingExit: (() -> Void)?
@@ -37,15 +36,11 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         return i
     }
 
-    private func image(_ agent: Agent, active: Bool) -> NSImage? {
-        if let i = images[agent] { return i }
-        guard let i = agent == .generic ? nil : NSImage(named: "menu-" + agent.rawValue) else {
-            return NSImage(systemSymbolName: active ? "bolt.shield.fill" : "bolt.shield", accessibilityDescription: nil)
-        }
-        i.isTemplate = true
-        images[agent] = i
+    private lazy var image: NSImage? = {
+        let i = NSImage(named: "menu") ?? NSImage(systemSymbolName: "bolt.shield", accessibilityDescription: nil)
+        i?.isTemplate = true
         return i
-    }
+    }()
 
     private var reduceMotion: Bool {
         #if TESTING
@@ -73,10 +68,9 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         hidden = false
         item?.isVisible = true
         let agent = controller.newestAgent
-        let i = image(agent ?? .generic, active: agent != nil)
-        i?.accessibilityDescription = "Lid Agent — \(agent.map { $0.title + " active" } ?? "idle"), Efficiency Mode \(controller.config.efficiency ? "on" : "off")"
-        if button.image !== i { button.image = i }
-        button.setAccessibilityLabel(i?.accessibilityDescription)
+        let label = "Lid Agent — \(agent.map { $0.title + " active" } ?? "idle"), Efficiency Mode \(controller.config.efficiency ? "on" : "off")"
+        if button.image !== image { button.image = image }
+        button.setAccessibilityLabel(label)
         if wasHidden && !reduceMotion {
             let pop = CABasicAnimation(keyPath: "transform")
             pop.fromValue = scaled(0.85, button)
@@ -173,7 +167,7 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
     #if TESTING
     func debug() -> String {
         let b = item?.button
-        return "hidden=\(hidden) visible=\(item?.isVisible ?? false) image=\(b?.image?.name() ?? b?.image?.accessibilityDescription ?? "-") template=\(b?.image?.isTemplate ?? false) size=\(b?.image?.size ?? .zero) alpha=\(b?.alphaValue ?? -1) animating=\(b?.layer?.animation(forKey: Self.animationKey) != nil) opacity=\(b?.layer?.presentation()?.opacity ?? -1) scale=\(b?.layer?.presentation()?.transform.m11 ?? -1) frame=\(b?.layer?.presentation()?.frame ?? .zero) menuOpen=\(menuOpen) effSwitch=\(efficiency.isOn) chimeSwitch=\(chimeRow.isOn) sound=\(sound != nil) ax=\(b?.accessibilityLabel() ?? "-")"
+        return "hidden=\(hidden) visible=\(item?.isVisible ?? false) image=\(b?.image?.name() ?? b?.image?.accessibilityDescription ?? "-") template=\(b?.image?.isTemplate ?? false) size=\(b?.image?.size ?? .zero) alpha=\(b?.alphaValue ?? -1) animating=\(b?.layer?.animation(forKey: Self.animationKey) != nil) opacity=\(b?.layer?.presentation()?.opacity ?? -1) scale=\(b?.layer?.presentation()?.transform.m11 ?? -1) frame=\(b?.layer?.presentation()?.frame ?? .zero) menuOpen=\(menuOpen) selected=\(item?.menu?.highlightedItem?.title.first.map(String.init) ?? "-") effSwitch=\(efficiency.isOn) chimeSwitch=\(chimeRow.isOn) sound=\(sound != nil) ax=\(b?.accessibilityLabel() ?? "-")"
     }
     /// Real events through the menu's own tracking loop: "click" hits a row's title, anything else is typed.
     func debugEvent(_ what: String) {

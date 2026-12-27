@@ -11,21 +11,14 @@ rm -rf build; mkdir -p "$RES" "$APP/Contents/MacOS" "$APP/Contents/Resources"
 
 echo "== Icons"
 swiftc -O Tools/icons.swift -o "$W/icons"
-first() { local f; for f in "$@"; do if [ -f "$f" ]; then echo "$f"; return; fi; done; }
-A=assets; [ -d "$A" ] || A=Assets
-icon=$(first "$A/app-icon.png" "$A/official_app_icon.png")
-"$W/icons" appicon "$W/icon.png" ${icon:+"$icon"}
+"$W/icons" appicon "$W/icon.png" Assets/app-icon.webp
 mkdir "$W/AppIcon.iconset"
 for s in 16 32 128 256 512; do
   sips -z $s $s "$W/icon.png" --out "$W/AppIcon.iconset/icon_${s}x${s}.png" >/dev/null
   sips -z $((s*2)) $((s*2)) "$W/icon.png" --out "$W/AppIcon.iconset/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$W/AppIcon.iconset" -o "$RES/AppIcon.icns"
-for n in main:Main chatgpt:Chatgpt gemini:Gemini; do
-  src=$(first "$A/icon-${n%%:*}.png" "$A/Menu_bar_${n##*:}.png")
-  if [ -n "$src" ]; then "$W/icons" template "$src" "$RES/menu-${n%%:*}"
-  else echo "menu-${n%%:*}: no artwork, the app will use an SF Symbol"; fi
-done
+"$W/icons" template Assets/menu-bar-icon.webp "$RES/menu"
 
 echo "== Compile"
 BIN="$APP/Contents/MacOS/lidagent"

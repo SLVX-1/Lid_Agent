@@ -97,7 +97,7 @@ def t_lifecycle():
     ok("snapshot 0600 in 0700", oct(os.stat(m.h + "/s/snapshot.kv").st_mode)[-3:] == "600" and oct(os.stat(m.h + "/s").st_mode)[-3:] == "700")
     a = sh("pmset", "-g", "assertions").stdout
     ok("idle-sleep assertion only", re.search(rf"pid {m.pid()}\(.*PreventUserIdleSystemSleep", a) and not re.search(rf"pid {m.pid()}\(.*Display", a))
-    u = m.ui(); ok("main template icon, 36x18, alpha 1", "menu-main" in u["image"] and u["template"] == "true" and "36.0, 18.0" in u["size"] and u["alpha"] == "1.0", u)
+    u = m.ui(); ok("template icon, 36x18, alpha 1", "menu" in u["image"] and u["template"] == "true" and "36.0, 18.0" in u["size"] and u["alpha"] == "1.0", u)
     t = time.time(); r = m.hook("done", "Stop", background_tasks=[]); ok(f"warm hook fast ({time.time()-t:.2f}s)", r.returncode == 0 and time.time() - t < 0.5)
     ok("icon fades out", wait(lambda: m.ui()["hidden"] == "true", 2), m.ui())
     ok("still guarding in grace", m.pm() == GUARD and m.pid())
@@ -117,9 +117,9 @@ def t_subagents():
 
 def t_agents():
     m = Mac()
-    for i, (l, img) in enumerate([(HOST, "menu-main"), ("chatgpt", "chatgpt"), ("gemini", "gemini"), ("codex", "chatgpt")]):
-        m.cli("start", "--label", l, "--id", str(i)); ok(f"icon for {l}", img in m.ui()["image"], m.ui())
-    m.cli("done", "--id", "3"); m.cli("done", "--id", "1"); m.cli("done", "--id", "2"); ok("falls back to the remaining agent", "menu-main" in m.ui()["image"])
+    for i, (l, shown) in enumerate([(HOST, HOST.title()), ("chatgpt", "ChatGPT"), ("gemini", "Gemini"), ("codex", "ChatGPT")]):
+        m.cli("start", "--label", l, "--id", str(i)); ok(f"menu names {l}", shown in m.ask("energy").split("|")[1], m.ask("energy"))
+    m.cli("done", "--id", "3"); m.cli("done", "--id", "1"); m.cli("done", "--id", "2"); ok("only the remaining agent is named", f"· {HOST.title()} active" in m.ask("energy"), m.ask("energy"))
     m.cli("restore"); ok("restore quits and restores", not m.pid() and m.pm() == m.orig)
 
 def t_refcount():
@@ -213,17 +213,28 @@ def t_animation():
     m.cli("start", "--id", "d"); time.sleep(.2); m.ask("stop"); ok("Stop & Quit", wait(lambda: not m.pid(), 2) and m.pm() == m.orig)
 
 def t_switches():
-    m = Mac("grace_seconds=1"); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); 
-    for i in range(3):  # anything else on the Mac may dismiss an open menu
-        m.ask("menu-long"); wait(lambda: m.ui()["menuOpen"] == "true", 2); time.sleep(.5)
-        if m.ui()["menuOpen"] == "true": break
-        print("info  menu was dismissed, opening it again")
-    ok("menu opens with both switches on", m.ui()["menuOpen"] == "true" and m.ui()["effSwitch"] == m.ui()["chimeSwitch"] == "true", m.ui()); time.sleep(.4)
-    def ev(e, k, v): m.ask("ev:" + e); return wait(lambda: m.ui()[k] == v, 1.5) and m.ui()["menuOpen"] == "true"
-    ok("click on the row flips Efficiency Mode, menu stays open", ev("click-eff", "effSwitch", "false"), m.ui()); ok("setting follows the switch", wait(lambda: m.pm()["lowpowermode"] == 0) and "efficiency_mode=0" in m.read("s/config.kv"))
-    ok("click flips Permission Chime", ev("click-chime", "chimeSwitch", "false") and "permission_chime=0" in m.read("s/config.kv"), m.ui())
-    m.ask("ev:down"); time.sleep(.3); a = m.ui(); m.ask("ev:space"); time.sleep(.5); b = m.ui(); m.ask("ev:down"); time.sleep(.3); m.ask("ev:return"); time.sleep(.5); c = m.ui()
-    ok("arrow keys with Space and Return flip switches", (a["effSwitch"], a["chimeSwitch"]) != (b["effSwitch"], b["chimeSwitch"]) != (c["effSwitch"], c["chimeSwitch"]), (a, b, c)); m.cli("restore"); ok("restored", m.pm() == m.orig)
+    # Someone using the Mac meanwhile moves the selection or closes the menu, so each step first gets the menu into place.
+    m = Mac("grace_seconds=1"); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD)
+    def opened():
+        if m.ui()["menuOpen"] != "true": m.ask("menu-long"); wait(lambda: m.ui()["menuOpen"] == "true", 2); time.sleep(.3)
+        return m.ui()["menuOpen"] == "true"
+    def flips(key, event, row=None):
+        for _ in range(5):
+            if not opened(): continue
+            for _ in range(6):
+                if row is None or m.ui()["selected"] == row: break
+                m.ask("ev:down"); time.sleep(.12)
+            else: continue
+            before = m.ui()[key]; m.ask("ev:" + event)
+            if wait(lambda: m.ui()[key] != before, 1): return m.ui()["menuOpen"] == "true"
+            print("info  disturbed, trying again")
+        return False
+    ok("menu opens with both switches on", opened() and m.ui()["effSwitch"] == m.ui()["chimeSwitch"] == "true", m.ui())
+    ok("click on the row flips Efficiency Mode, menu stays open", flips("effSwitch", "click-eff"), m.ui()); ok("setting follows the switch", wait(lambda: m.pm()["lowpowermode"] == 0) and "efficiency_mode=0" in m.read("s/config.kv"))
+    ok("click flips Permission Chime", flips("chimeSwitch", "click-chime") and "permission_chime=0" in m.read("s/config.kv"), m.ui())
+    for key, row in (("effSwitch", "E"), ("chimeSwitch", "P")):
+        for k in ("space", "return"): ok(f"{k} flips {key}, menu stays open", flips(key, k, row), m.ui())
+    m.cli("restore"); ok("restored", m.pm() == m.orig)
 
 def t_reduce():
     m = Mac("grace_seconds=3"); m.env["LIDAGENT_TEST_REDUCE"] = "1"; m.cli("start", "--id", "a"); time.sleep(.4); m.cli("done", "--id", "a"); scales = set(); t = time.time(); end = 0
