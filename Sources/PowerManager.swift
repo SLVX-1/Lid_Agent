@@ -10,27 +10,27 @@ struct Battery {
     var onAC = true, charging = false, percent: Int?
     var mAh: Int?, mV: Int?, mA: Int?
 
-    /// nil on Macs without a battery.
     static func read() -> Battery? {
         #if TESTING
         if let kv = readKV(Paths.home + "/battery") {
+            if kv["none"] != nil { return nil }
             return Battery(onAC: kv["ac"] == "1", charging: kv["ac"] == "1", percent: kv["pct"].flatMap(Int.init),
                            mAh: kv["mah"].flatMap(Int.init), mV: 12000, mA: -400)
         }
         #endif
-        let service = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("AppleSmartBattery"))
+        let service = IOServiceGetMatchingService(0, IOServiceMatching("AppleSmartBattery"))
         guard service != 0 else { return nil }
         defer { IOObjectRelease(service) }
         var props: Unmanaged<CFMutableDictionary>?
         guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
               let d = props?.takeRetainedValue() as? [String: Any] else { return nil }
-        // Raw capacity sits at the top level on older systems and inside BatteryData on macOS 27.
+        // in BatteryData since macOS 27, top level before
         let nested = d["BatteryData"] as? [String: Any] ?? [:]
         func int(_ k: String) -> Int? { ((d[k] ?? nested[k]) as? NSNumber).map { Int(Int64(bitPattern: $0.uint64Value)) } }
         var b = Battery()
         b.onAC = (d["ExternalConnected"] as? Bool) ?? true
         b.charging = (d["IsCharging"] as? Bool) ?? false
-        b.mAh = int("AppleRawCurrentCapacity")
+        b.mAh = int("AppleRawCurrentCapacity") ?? int("CurrentCapacity").flatMap { (int("MaxCapacity") ?? 0) > 100 ? $0 : nil }
         b.mV = int("Voltage")
         b.mA = int("InstantAmperage").flatMap { $0 == 0 ? nil : $0 } ?? int("Amperage")
         b.percent = percentage()
@@ -69,8 +69,7 @@ func thermalName(_ t: ProcessInfo.ThermalState) -> String {
     }
 }
 
-/// Current pmset values. A battery key that macOS does not list is not supported on this Mac.
-func readPowerSettings() -> [PowerKey: Int]? {
+func readPmset() -> [PowerKey: Int]? {
     #if TESTING
     let tool = ProcessInfo.processInfo.environment["LIDAGENT_TEST_PMSET"]!
     #else
@@ -90,7 +89,7 @@ func readPowerSettings() -> [PowerKey: Int]? {
         guard onBattery else { continue }
         for k in PowerKey.allCases where k != .disablesleep { if let v = value(l, k.rawValue) { out[k] = v } }
     }
-    if out[.powermode] != nil { out[.lowpowermode] = nil }  // same setting; powermode also carries High Power
+    if out[.powermode] != nil { out[.lowpowermode] = nil }  // same setting, but powermode also does High Power
     return out
 }
 
@@ -104,7 +103,7 @@ final class PowerManager {
 
     func original(_ k: PowerKey) -> Int? { snapshot?.original[k] }
 
-    /// Blocks idle sleep only; the display may still sleep.
+    // idle sleep only, the display may still turn off
     func holdAssertion() {
         guard assertion == 0 else { return }
         IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
@@ -116,9 +115,9 @@ final class PowerManager {
     }
 
     func begin(_ b: Battery) {
-        guard snapshot == nil, let now = readPowerSettings() else { return }
+        guard snapshot == nil, let now = readPmset() else { return }
         current = now
-        // Leftovers of a crash that could not be undone yet still hold the true originals.
+        // left by a crash, so still the true originals
         snapshot = Snapshot.load() ?? Snapshot()
         snapshot!.original.merge(now) { old, _ in old }
         resetBaseline(b)
@@ -131,16 +130,15 @@ final class PowerManager {
         snapshot?.baselineValid = !b.onAC && b.mAh != nil && b.mV != nil
     }
 
-    func invalidateBaseline() { snapshot?.baselineValid = false }
+    func dropBaseline() { snapshot?.baselineValid = false }
 
-    /// Applies the wanted values and returns the writes that were refused.
     func apply(_ want: [PowerWrite]) -> [PowerWrite] {
         guard snapshot != nil else { return want }
         let todo = want.filter { current[$0.key] != nil && current[$0.key] != $0.value }
         guard !todo.isEmpty else { return [] }
         let before = snapshot!.modified
         snapshot!.modified.formUnion(todo.map(\.key))
-        guard snapshot!.save() else { snapshot!.modified = before; return todo }  // no snapshot on disk, no change
+        guard snapshot!.save() else { snapshot!.modified = before; return todo }  // nothing on disk, no change
         for (i, w) in todo.enumerated() {
             if backend.set(w.key, w.value) { current[w.key] = w.value; continue }
             let refused = Array(todo[i...])
@@ -151,7 +149,7 @@ final class PowerManager {
         return []
     }
 
-    /// Before writes go through the administrator dialog: record them so a crash can still undo them.
+    // saved first so a crash can still undo it
     func willElevate(_ writes: [PowerWrite]) {
         snapshot?.modified.formUnion(writes.map(\.key))
         _ = snapshot?.save()
@@ -163,10 +161,9 @@ final class PowerManager {
         if snapshot?.modified.isEmpty == true { unlink(Paths.snapshot) } else { _ = snapshot?.save() }
     }
 
-    /// Puts back every key Lid Agent changed. Returns what is still wrong; the snapshot file stays until nothing is.
     static func restore() -> [PowerWrite] {
         guard let s = Snapshot.load() else { return [] }
-        guard let now = readPowerSettings() else { return s.modified.compactMap { k in s.original[k].map { (k, $0) } } }
+        guard let now = readPmset() else { return s.modified.compactMap { k in s.original[k].map { (k, $0) } } }
         let failed = PowerKey.allCases.compactMap { k -> PowerWrite? in
             guard s.modified.contains(k), let o = s.original[k], now[k] != o else { return nil }
             return backend.set(k, o) ? nil : (k, o)
@@ -177,7 +174,6 @@ final class PowerManager {
 
     func forget() { snapshot = nil; current = [:] }
 
-    /// "1.4 W avg · 0.5 Wh · 22m", or the momentary draw when there is no usable baseline yet.
     func energyText(_ b: Battery) -> String? {
         if let s = snapshot, s.baselineValid, let mAh = b.mAh, let mV = b.mV {
             let used = s.mAh - mAh, secs = Date().timeIntervalSince1970 - s.wall
@@ -194,11 +190,10 @@ final class PowerManager {
 
 // MARK: - Efficiency clamp
 
-/// PRIO_DARWIN_BG on a process and everything below it. Children inherit it at fork but do not follow a later reset,
-/// so both directions walk the tree.
+// Children inherit this at fork but not a later reset, so walk the tree both ways.
 func setClamp(_ pid: pid_t, _ on: Bool, depth: Int = 0) {
     guard pid > 1, pid != getpid(), depth < 12 else { return }
-    _ = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), on ? PRIO_DARWIN_BG : 0)  // ESRCH/EPERM: gone or not ours
+    _ = setpriority(PRIO_DARWIN_PROCESS, id_t(pid), on ? PRIO_DARWIN_BG : 0)  // gone or not ours
     var kids = [pid_t](repeating: 0, count: 512)
     let n = Int(proc_listchildpids(pid, &kids, Int32(kids.count * MemoryLayout<pid_t>.size)))
     for k in kids.prefix(max(0, min(n, kids.count))) { setClamp(k, on, depth: depth + 1) }
@@ -207,11 +202,16 @@ func setClamp(_ pid: pid_t, _ on: Bool, depth: Int = 0) {
 final class ClampTable {
     private(set) var refs: [pid_t: Int] = [:]
     private(set) var clamped: Set<pid_t> = []
+    // on Intel it only starves the agent
+    private static let hasEfficiencyCores: Bool = {
+        var levels: Int32 = 0, size = MemoryLayout<Int32>.size
+        return sysctlbyname("hw.nperflevels", &levels, &size, nil, 0) == 0 && levels > 1
+    }()
     var enabled = false {
         didSet { if enabled != oldValue { refs.keys.forEach(update) } }
     }
     private func update(_ pid: pid_t) {
-        let want = enabled && refs[pid] != nil
+        let want = enabled && Self.hasEfficiencyCores && refs[pid] != nil
         guard want != clamped.contains(pid) else { return }
         setClamp(pid, want)
         if want { clamped.insert(pid) } else { clamped.remove(pid) }

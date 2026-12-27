@@ -16,7 +16,7 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
 
     private func makeItem() -> NSStatusItem {
         let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
-        i.isVisible = true  // AppKit remembers a hidden item across launches
+        i.isVisible = true  // AppKit remembers hidden items
         i.button?.wantsLayer = true
         let menu = NSMenu()
         menu.autoenablesItems = false
@@ -24,7 +24,9 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         let quit = NSMenuItem(title: "Stop & Quit", action: #selector(AppController.stopAndQuit), keyEquivalent: "")
         quit.target = controller
         quit.image = NSImage(systemSymbolName: "power", accessibilityDescription: nil)
-        if #available(macOS 27, *) { quit.preferredImageVisibility = .visible }  // hidden by default there; the switch rows have icons
+        #if compiler(>=6.4)  // unknown to older SDKs
+        if #available(macOS 27, *) { quit.preferredImageVisibility = .visible }  // hidden by default since 27
+        #endif
         func row(_ title: String, _ view: NSView) -> NSMenuItem {
             let m = NSMenuItem(title: title, action: nil, keyEquivalent: "")
             m.view = view
@@ -51,11 +53,10 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
 
     private var targetAlpha: CGFloat { controller.config.efficiency ? 1 : 0.6 }
 
-    /// Redraws the icon for the current state, undoing any exit animation when something is active again.
     func refresh() {
         guard controller != nil else { return }
         let returning = controller.phase == .active || controller.phase == .idle
-        guard returning else { return }  // finished: whatever the exit animation left stays through the grace period
+        guard returning else { return }
         exitPending = false
         pendingExit = nil
         let wasHidden = hidden
@@ -67,7 +68,7 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         button.alphaValue = targetAlpha
         hidden = false
         item?.isVisible = true
-        let agent = controller.newestAgent
+        let agent = controller.latest
         let label = "Lid Agent — \(agent.map { $0.title + " active" } ?? "idle"), Efficiency Mode \(controller.config.efficiency ? "on" : "off")"
         if button.image !== image { button.image = image }
         button.setAccessibilityLabel(label)
@@ -82,12 +83,11 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
     }
 
     private func scaled(_ s: CGFloat, _ v: NSView) -> CATransform3D {
-        // Scale about the visual center without touching anchorPoint.
+        // scale around the visual centre
         let a = v.layer?.anchorPoint ?? .zero, dx = v.bounds.width * (0.5 - a.x), dy = v.bounds.height * (0.5 - a.y)
         return CATransform3DTranslate(CATransform3DScale(CATransform3DMakeTranslation(dx, dy, 0), s, s, 1), -dx, -dy, 0)
     }
 
-    /// Pop and fade. Waits for an open menu to close and never hides a warning.
     func exit(then done: (() -> Void)?) {
         if done == nil && controller.note != nil { refresh(); return }
         if menuOpen { exitPending = true; pendingExit = done; updateMenu(); return }
@@ -141,7 +141,7 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         for r in [efficiency, chimeRow] { let on = item?.view === r; if r.highlighted != on { r.highlighted = on } }
     }
 
-    /// An open menu would keep the administrator dialog from getting clicks.
+    // an open menu swallows clicks meant for the dialog
     func closeMenu() { if menuOpen { item?.menu?.cancelTracking() } }
 
     func menuWillOpen(_: NSMenu) { menuOpen = true; updateMenu() }
@@ -169,7 +169,6 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         let b = item?.button
         return "hidden=\(hidden) visible=\(item?.isVisible ?? false) image=\(b?.image?.name() ?? b?.image?.accessibilityDescription ?? "-") template=\(b?.image?.isTemplate ?? false) size=\(b?.image?.size ?? .zero) alpha=\(b?.alphaValue ?? -1) animating=\(b?.layer?.animation(forKey: Self.animationKey) != nil) opacity=\(b?.layer?.presentation()?.opacity ?? -1) scale=\(b?.layer?.presentation()?.transform.m11 ?? -1) frame=\(b?.layer?.presentation()?.frame ?? .zero) menuOpen=\(menuOpen) selected=\(item?.menu?.highlightedItem?.title.first.map(String.init) ?? "-") effSwitch=\(efficiency.isOn) chimeSwitch=\(chimeRow.isOn) sound=\(sound != nil) ax=\(b?.accessibilityLabel() ?? "-")"
     }
-    /// Real events through the menu's own tracking loop: "click" hits a row's title, anything else is typed.
     func debugEvent(_ what: String) {
         guard let w = efficiency.window else { return }
         let t = ProcessInfo.processInfo.systemUptime

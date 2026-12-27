@@ -1,6 +1,5 @@
 import AppKit
 
-/// Shared by the menu's view rows. Nothing here draws a background, so the menu's own Liquid Glass shows through.
 private let inset: CGFloat = 16, iconColumn: CGFloat = 14, gap: CGFloat = 5
 
 private func pin(_ stack: NSStackView, in view: NSView, height: CGFloat) {
@@ -39,12 +38,10 @@ final class HeaderRow: NSView {
     }
 }
 
-/// Icon, title and a real switch. A click anywhere on the row, Space or Return flips it, and the menu stays open.
 final class SwitchRow: NSView {
     let toggle = NSSwitch()
     private let icon = NSImageView()
-    /// macOS draws a switch grey when its window is not key, and menu windows never are. The accent colour sits behind
-    /// the switch's translucent track, so "on" still looks on.
+    // Menu windows are never key, so macOS greys the switch out. Its track is translucent: put the accent colour behind it.
     private let tint = NSBox()
     private weak var target: AnyObject?
     private let action: Selector
@@ -95,7 +92,6 @@ final class SwitchRow: NSView {
         NSApp.sendAction(action, to: target, from: self)
     }
 
-    /// Marks the row for keyboard users without painting over the glass.
     var highlighted = false {
         didSet {
             icon.contentTintColor = highlighted ? .controlAccentColor : .labelColor

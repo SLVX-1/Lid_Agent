@@ -6,12 +6,11 @@ enum Agent: String {
     var title: String {
         switch self { case .main: HostAgent.name; case .chatgpt: "ChatGPT"; case .gemini: "Gemini"; case .generic: "Agent" }
     }
-    /// Accepts agent names, labels and command names.
     static func infer(_ s: String?) -> Agent {
         let s = (s ?? "").lowercased()
         if s.contains(HostAgent.id) { return .main }
         if s.contains("codex") || s.contains("chatgpt") || s.contains("openai") { return .chatgpt }
-        if s.contains("gemini") || s == "google" { return .gemini }
+        if s.contains("gemini") || s.contains("antigravity") || s == "agy" || s == "google" { return .gemini }
         return .generic
     }
 }
@@ -36,23 +35,24 @@ final class AppController: NSObject, NSApplicationDelegate {
     private(set) var sessions: [String: Session] = [:]
     private(set) var phase = Phase.idle
     private(set) var note: Note?
-    private(set) var thermalOverride = false
+    private(set) var hot = false
     private var socket: ControlSocket!
     private var setup: SetupWindow?
-    private var background: Bool
-    private var opened: Bool          // the user opened the app and nothing has run since
+    private let background, owner: Bool
+    private var opened: Bool
     private var elevating = false
     private var dialog: pid_t = 0
     private var watched: Set<pid_t> = []
-    private var clampsReleasedByUser = false
+    private var userUnclamped = false
     private var order = 0
-    private var graceOverride: Int?
+    private var customGrace: Int?
     private var graceTimer, criticalTimer, cooldownTimer: CFRunLoopTimer?
     private var leftover: [PowerWrite] = []
     private var lastPower: (onAC: Bool, low: Bool)?
 
-    init(background: Bool) {
+    init(background: Bool, owner: Bool) {
         self.background = background
+        self.owner = owner
         opened = !background
         super.init()
         socket = ControlSocket { [unowned self] in handle($0) }
@@ -60,7 +60,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         ui.controller = self
     }
 
-    /// Undoes a crashed run first: once the socket is open, a snapshot on disk may belong to a live session.
+    // Clean up after a crash before the socket opens. Later on the snapshot could belong to a live session.
     func listen() -> Bool {
         leftover = PowerManager.restore()
         return socket.open()
@@ -79,17 +79,17 @@ final class AppController: NSObject, NSApplicationDelegate {
         if let src = IOPSNotificationCreateRunLoopSource({ _ in MainActor.assumeIsolated { app.powerChanged() } }, nil)?.takeRetainedValue() {
             CFRunLoopAddSource(CFRunLoopGetMain(), src, .commonModes)
         }
-        _ = ProcessInfo.processInfo.thermalState  // must be read once before its notification is delivered
+        _ = ProcessInfo.processInfo.thermalState  // no notification until it has been read once
         NotificationCenter.default.addObserver(self, selector: #selector(thermalNote), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(powerOff), name: NSWorkspace.willPowerOffNotification, object: nil)
-        if !background && !SetupWindow.isComplete(config) { showSetup(); return }
-        // A background launch that never receives its session must not linger.
+        if !background && !SetupWindow.isDone(config) { showSetup(); return }
+        _ = after(3, tolerance: 2) { self.syncHooks() }
         if background && sessions.isEmpty { enterGrace() } else { ui.refresh() }
     }
 
     func applicationShouldHandleReopen(_: NSApplication, hasVisibleWindows: Bool) -> Bool {
         guard phase != .shuttingDown, setup == nil else { return false }
-        if !SetupWindow.isComplete(config) { showSetup() }
+        if !SetupWindow.isDone(config) { showSetup() }
         if phase == .grace { cancelGrace(); standDown() }
         if phase == .idle { opened = true }
         if phase == .active { reconcile(interactive: true) }
@@ -97,11 +97,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         return false
     }
 
-    func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply {
-        tearDown()
-        _ = PowerManager.restore()
-        return .terminateNow
-    }
+    func applicationShouldTerminate(_: NSApplication) -> NSApplication.TerminateReply { emergencyQuit() }
 
     @objc private func powerOff() { emergencyQuit() }
 
@@ -109,25 +105,37 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard setup == nil else { return }
         setup = SetupWindow(events: events) { [unowned self] finished in
             setup = nil
-            if finished { config = Config.load(); config.setupDone = true; config.save() }
+            if finished { config.hosts.formUnion(Host.found.map(\.id)); config.setupDone = true; config.save() }
             opened = sessions.isEmpty
             ui.refresh()
+        }
+    }
+
+    // Hooks someone deleted by hand are left alone.
+    private func syncHooks() {
+        guard phase != .shuttingDown, setup == nil, SetupWindow.inApplications else { return }
+        for h in Host.found where h.hooked || !config.hosts.contains(h.id) {
+            if h.add() != .failed && config.hosts.insert(h.id).inserted { config.save() }
         }
     }
 
     // MARK: Requests from the CLI
 
     private func handle(_ m: Message) -> String? {
-        guard phase != .shuttingDown else { return nil }  // the caller retries against a fresh instance
+        guard phase != .shuttingDown else { return nil }
         let key = m["key"] as? String ?? ""
         switch m["cmd"] as? String {
         case "ping": return "ok"
         case "start":
             guard !key.isEmpty else { return "ignored" }
-            return start(key, Agent(rawValue: m["agent"] as? String ?? "") ?? .generic, (m["pid"] as? Int).map(pid_t.init), m["grace"] as? Int)
+            let pid = (m["pid"] as? Int).flatMap(pid_t.init(exactly:)).flatMap { $0 > 1 ? $0 : nil }
+            return start(key, Agent(rawValue: m["agent"] as? String ?? "") ?? .generic, pid, m["grace"] as? Int)
         case "done":
             for k in sessions.keys where k == key || (m["all"] as? Bool == true && k.hasPrefix(key + ":")) { drop(k) }
             settle()
+            return "ok"
+        case "limit":
+            if sessions[key] != nil { expire(key, minutes: m["minutes"] as? Int ?? 30) }
             return "ok"
         case "chime":
             if config.chime { ui.chime() }
@@ -143,6 +151,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         case "stop": soon { self.stopAndQuit() }; return "ok"
         case "ui": return ui.debug()
         case "shot": setup?.shot(); return "ok"
+        case "move": soon { self.setup?.moveIn() }; return "ok"
+        case "message": return setup?.message ?? "-"
+        case "set-up": soon { self.setup?.setUp() }; return "ok"
         case "menu": soon { self.ui.debugMenu(seconds: 1.2) }; return "ok"
         case "menu-long": soon { self.ui.debugMenu(seconds: 25) }; return "ok"
         case let c? where c.hasPrefix("ev:"): ui.debugEvent(String(c.dropFirst(3))); return "ok"
@@ -167,20 +178,23 @@ final class AppController: NSObject, NSApplicationDelegate {
             order += 1
             sessions[key] = Session(agent: agent, pid: pid, order: order)
         }
-        if let t = sessions[key]!.expiry { CFRunLoopTimerInvalidate(t) }
-        // Without a process to watch, a killed terminal would otherwise hold the Mac awake down to the cutoff.
-        let minutes = config.maxMinutes > 0 ? config.maxMinutes : (pid == nil ? 180 : 0)
-        sessions[key]!.expiry = minutes == 0 ? nil : after(Double(minutes) * 60, tolerance: 30) { [weak self] in
-            self?.drop(key); self?.settle()
-        }
-        if let grace { graceOverride = grace }
+        // nothing to watch, so a killed terminal would hold the Mac awake for hours
+        expire(key, minutes: config.maxMinutes > 0 ? config.maxMinutes : (pid == nil ? 180 : 0))
+        if let grace { customGrace = max(0, grace) }
         opened = false
         cancelGrace()
         let wasActive = phase == .active
         phase = .active
         ui.refresh()
-        soon { if self.phase == .active { if !wasActive { self.thermalChanged() }; self.reconcile() } }  // after the hook has its reply
+        soon { if self.phase == .active { if !wasActive { self.thermalChanged() }; self.reconcile() } }  // let the hook return first
         return "ok"
+    }
+
+    private func expire(_ key: String, minutes: Int) {
+        if let t = sessions[key]?.expiry { CFRunLoopTimerInvalidate(t) }
+        sessions[key]?.expiry = minutes <= 0 ? nil : after(Double(minutes) * 60, tolerance: 30) { [weak self] in
+            self?.drop(key); self?.settle()
+        }
     }
 
     private func exited(_ pid: pid_t) {
@@ -204,14 +218,14 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func enterGrace() {
         phase = .grace
-        graceTimer = after(Double(graceOverride ?? config.grace), tolerance: 1.5) { [weak self] in self?.shutDown(interactive: false) }
+        graceTimer = after(Double(customGrace ?? config.grace), tolerance: 1.5) { [weak self] in self?.shutDown(interactive: false) }
     }
 
     private func cancelGrace() {
         if let t = graceTimer { CFRunLoopTimerInvalidate(t); graceTimer = nil }
     }
 
-    /// The user opened the app during the grace period: stop guarding but stay.
+    // opened during the grace period: stay, but stop guarding
     private func standDown() {
         clamps.enabled = false
         power.releaseAssertion()
@@ -220,17 +234,16 @@ final class AppController: NSObject, NSApplicationDelegate {
         phase = .idle
     }
 
-    /// Brings pmset, the assertion and the clamps in line with the current state.
     func reconcile(interactive: Bool = false) {
         guard phase == .active || phase == .grace, !elevating else { return }
         power.holdAssertion()
-        guard let b = Battery.read() else { updateClamps(onBattery: false); return }  // desktop: the assertion is enough
+        guard let b = Battery.read() else { updateClamps(onBattery: false); return }  // desktops only need the assertion
         if b.atCutoff(config.cutoff) { shutDown(interactive: false); return }
         lastPower = (b.onAC, false)
         power.begin(b)
         var want: [PowerWrite] = [(.disablesleep, 1)]
         if !b.onAC {
-            let low = config.efficiency || thermalOverride
+            let low = config.efficiency || hot
             want.append((power.modeKey, low ? 1 : 0))
             for k in [PowerKey.powernap, .proximitywake] { if let o = power.original(k) { want.append((k, low ? 0 : o)) } }
         }
@@ -242,7 +255,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func updateClamps(onBattery: Bool) {
-        clamps.enabled = onBattery ? (config.efficiency || (thermalOverride && !clampsReleasedByUser)) : (config.efficiency && config.efficiencyOnAC)
+        clamps.enabled = onBattery ? (config.efficiency || (hot && !userUnclamped)) : (config.efficiency && config.efficiencyOnAC)
     }
 
     private func elevate(_ writes: [PowerWrite], restoring: Bool, then: ((Bool) -> Void)? = nil) {
@@ -267,12 +280,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         if let l = lastPower, l == now { return }
         let was = lastPower
         lastPower = now
-        if let was, was.onAC != b.onAC { b.onAC ? power.invalidateBaseline() : power.resetBaseline(b) }
+        if let was, was.onAC != b.onAC { b.onAC ? power.dropBaseline() : power.resetBaseline(b) }
         reconcile()
     }
 
     @objc nonisolated private func thermalNote() {
-        // Posted on a private queue; hop to the main run loop.
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { MainActor.assumeIsolated { app.thermalChanged() } }
         CFRunLoopWakeUp(CFRunLoopGetMain())
     }
@@ -285,11 +297,11 @@ final class AppController: NSObject, NSApplicationDelegate {
         } else if let c = criticalTimer { CFRunLoopTimerInvalidate(c); criticalTimer = nil }
         if t == .serious || t == .critical {
             if let c = cooldownTimer { CFRunLoopTimerInvalidate(c); cooldownTimer = nil }
-            if !thermalOverride { thermalOverride = true; reconcile() }
-        } else if thermalOverride && cooldownTimer == nil {
+            if !hot { hot = true; reconcile() }
+        } else if hot && cooldownTimer == nil {
             cooldownTimer = after(60, tolerance: 2) { [weak self] in
                 guard let self else { return }
-                cooldownTimer = nil; thermalOverride = false; clampsReleasedByUser = false
+                cooldownTimer = nil; hot = false; userUnclamped = false
                 reconcile()
             }
         }
@@ -300,9 +312,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     @objc func toggleEfficiency() {
         config.efficiency.toggle()
         config.save()
-        clampsReleasedByUser = !config.efficiency
+        userUnclamped = !config.efficiency
         ui.refresh()
-        _ = after(0.3, tolerance: 0) { self.reconcile(interactive: true) }  // pmset blocks briefly; let the switch finish sliding
+        _ = after(0.3, tolerance: 0) { self.reconcile(interactive: true) }  // pmset blocks; let the switch finish sliding
     }
 
     @objc func toggleChime() { config.chime.toggle(); config.save(); ui.refresh() }
@@ -316,10 +328,10 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func tearDown() {
         phase = .shuttingDown
-        if dialog > 0 { kill(dialog, SIGKILL) }  // an answer after we quit must not change anything
+        if dialog > 0 { kill(dialog, SIGKILL) }
         for t in [graceTimer, criticalTimer, cooldownTimer] { if let t { CFRunLoopTimerInvalidate(t) } }
         graceTimer = nil; criticalTimer = nil; cooldownTimer = nil
-        socket.shut()  // first, so no new session can land on a dying instance
+        socket.shut()  // first, or a new session could land here
         for k in Array(sessions.keys) { drop(k) }
         clamps.enabled = false
         power.releaseAssertion()
@@ -329,32 +341,32 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard phase != .shuttingDown else { return }
         tearDown()
         let failed = PowerManager.restore()
-        if failed.isEmpty || !interactive { exit(0) }  // on failure the snapshot stays for the next launch or `restore`
+        if failed.isEmpty || !interactive { exit(0) }  // the snapshot stays for next time
         elevate(failed, restoring: true) { [self] ok in
             if ok { exit(0) }
-            // Quitting now would leave sleep disabled with nothing on screen to say so.
+            // quitting now would leave sleep off with nothing on screen to say so
             power.forget(); phase = .idle; opened = true
             _ = socket.open()
             ui.refresh()
         }
     }
 
-    private func emergencyQuit() {
+    private func emergencyQuit() -> Never {
         if phase != .shuttingDown { tearDown() }
-        _ = PowerManager.restore()
+        if owner { _ = PowerManager.restore() }  // otherwise another copy is guarding
         exit(0)
     }
 
     // MARK: Text
 
-    var newestAgent: Agent? { sessions.values.max { $0.order < $1.order }?.agent }
+    var latest: Agent? { sessions.values.max { $0.order < $1.order }?.agent }
 
     func statusLine() -> String {
         if let note { return "Lid Agent · " + note.rawValue }
         if !sessions.isEmpty {
             var names: [String] = []
             for s in sessions.values.sorted(by: { $0.order < $1.order }) where !names.contains(s.agent.title) { names.append(s.agent.title) }
-            return "Lid Agent · " + names.joined(separator: " & ") + " active" + (thermalOverride ? " · Thermal protection" : "")
+            return "Lid Agent · " + names.joined(separator: " & ") + " active" + (hot ? " · Thermal protection" : "")
         }
         if let b = Battery.read(), b.atCutoff(config.cutoff) { return "Lid Agent · Paused (battery ≤ \(config.cutoff)%)" }
         return "Lid Agent · Idle"
@@ -369,7 +381,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func statusReport() -> String {
-        var out = ["state: \(phase)\(thermalOverride ? " (thermal protection)" : "")\(note.map { " (\($0.rawValue))" } ?? "")"]
+        var out = ["state: \(phase)\(hot ? " (thermal protection)" : "")\(note.map { " (\($0.rawValue))" } ?? "")"]
         for (k, s) in sessions.sorted(by: { $0.value.order < $1.value.order }) {
             out.append("session: \(k)  agent=\(s.agent.title)  pid=\(s.pid.map(String.init) ?? "-")  \(Int(Date().timeIntervalSince(s.started) / 60))m")
         }

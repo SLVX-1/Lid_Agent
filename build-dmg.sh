@@ -3,7 +3,7 @@
 # Optional: LIDAGENT_SIGN_IDENTITY, LIDAGENT_NOTARY_PROFILE.
 set -euo pipefail
 cd "$(dirname "$0")"
-SDK=$(xcrun --sdk macosx --show-sdk-path); SDKV=$(xcrun --sdk macosx --show-sdk-version); MINOS=13.0
+SDK=$(xcrun --sdk macosx --show-sdk-path); SDKV=$(xcrun --sdk macosx --show-sdk-version); MINOS=12.0
 # Assembled outside the project: iCloud tags bundles in Documents with attributes that codesign rejects.
 W=$(mktemp -d); trap 'rm -rf "$W"' EXIT
 APP="$W/stage/Lid Agent.app"; DMG="$W/Lid Agent.dmg"; RES=build/resources
@@ -22,13 +22,20 @@ iconutil -c icns "$W/AppIcon.iconset" -o "$RES/AppIcon.icns"
 
 echo "== Compile"
 BIN="$APP/Contents/MacOS/lidagent"
-swiftc -target arm64-apple-macos$MINOS -sdk "$SDK" -default-isolation MainActor -Osize -whole-module-optimization \
-  -warnings-as-errors -Xlinker -dead_strip Sources/*.swift -o "$BIN"
-if ! vtool -show-build "$BIN" | grep -Eq "sdk $SDKV\$"; then
-  vtool -set-build-version macos $MINOS "$SDKV" -replace -output "$W/fixed" "$BIN" && mv "$W/fixed" "$BIN" && chmod +x "$BIN"
-fi
-vtool -show-build "$BIN" | grep -Eq "minos $MINOS\$"
-strip -x "$BIN"
+compile() {
+  # The compatibility library only patches async code, which this app has none of, and Apple's tools no longer ship it for Intel.
+  swiftc -target $1-apple-macos$MINOS -sdk "$SDK" -default-isolation MainActor -Osize -whole-module-optimization \
+    -runtime-compatibility-version none -warnings-as-errors -Xlinker -dead_strip Sources/*.swift -o "$W/$1"
+  if ! vtool -show-build "$W/$1" | grep -Eq "sdk $SDKV\$"; then
+    vtool -set-build-version macos $MINOS "$SDKV" -replace -output "$W/$1" "$W/$1"
+  fi
+  vtool -show-build "$W/$1" | grep -Eq "minos $MINOS\$"
+}
+compile arm64 & ARM=$!
+compile x86_64
+wait $ARM
+lipo -create "$W/arm64" "$W/x86_64" -output "$BIN"
+strip -x "$BIN"; chmod 755 "$BIN"
 cp "$RES"/* "$APP/Contents/Resources/"
 cp Tools/Info.plist "$APP/Contents/Info.plist"
 plutil -lint -s "$APP/Contents/Info.plist"

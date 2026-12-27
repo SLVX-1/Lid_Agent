@@ -10,6 +10,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
 
     #if TESTING
     static let inApplications = ProcessInfo.processInfo.environment["LIDAGENT_TEST_INSTALLED"] != nil
+    var message: String { text.stringValue + " [" + button.title + "]" }
     func shot() {
         let v = window.contentView!, r = v.bitmapImageRepForCachingDisplay(in: v.bounds)!
         v.cacheDisplay(in: v.bounds, to: r)
@@ -18,9 +19,9 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     #else
     static var inApplications: Bool { Bundle.main.bundlePath == Paths.bundle }
     #endif
-    static var needsPrivileges: Bool { Battery.read() != nil }
-    static func isComplete(_ c: Config) -> Bool {
-        inApplications && (c.setupDone || ((!needsPrivileges || backend.installed) && (!Hooks.hostInstalled || Hooks.installed)))
+    static var needsAdmin: Bool { Battery.read() != nil }
+    static func isDone(_ c: Config) -> Bool {
+        inApplications && (c.setupDone || ((!needsAdmin || backend.installed) && Host.found.allSatisfy(\.upToDate)))
     }
 
     init(events: Events, onClose: @escaping (Bool) -> Void) {
@@ -49,10 +50,14 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         ])
         window.contentView = content
         if Self.inApplications {
-            show("Lid Agent keeps your Mac awake while an AI agent is working, even with the lid closed, then puts your sleep settings back.\n\nSetup links the lidagent command, adds hooks to \(HostAgent.product), and asks once for an administrator password to allow a few exact pmset commands.",
+            let agents = Host.found.map(\.name)
+            show("Lid Agent keeps your Mac awake while an AI agent is working, even with the lid closed, then puts your sleep settings back.\n\n"
+                 + "Setup links the lidagent command, adds hooks to " + (agents.isEmpty ? "your agents once you install one" : Self.list(agents))
+                 + (Self.needsAdmin ? ", and asks once for an administrator password to allow a few exact pmset commands." : "."),
                  "Set Up Lid Agent", #selector(setUp))
         } else {
-            show("Drag Lid Agent into your Applications folder, then open it from there.\n\nNothing has been changed on this Mac.", "Quit", #selector(quit))
+            show("Lid Agent works from your Applications folder. It can copy itself there and open the copy.\n\nNothing has been changed on this Mac.",
+                 "Move to Applications", #selector(moveIn))
         }
         window.center()
         NSApp.activate(ignoringOtherApps: true)
@@ -67,25 +72,46 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         window.setContentSize(window.contentView!.fittingSize)
     }
 
-    @objc private func quit() { exit(0) }
+    private static func list(_ s: [String]) -> String {
+        s.count < 3 ? s.joined(separator: " and ") : s.dropLast().joined(separator: ", ") + " and " + s.last!
+    }
+
+    @objc private func quit() { NSApp.terminate(nil) }
     @objc private func close() { window.close() }
 
-    @objc private func setUp() {
+    @objc func moveIn() {
+        let copy = Paths.bundle + ".new", old = Bundle(path: Paths.bundle)
+        func failed(_ why: String) {
+            _ = run(["/bin/rm", "-rf", copy])
+            show(why + "\n\nDrag Lid Agent into your Applications folder in Finder instead, then open it from there.", "Quit", #selector(quit))
+        }
+        if access(Paths.bundle, F_OK) == 0, old?.bundleIdentifier != Bundle.main.bundleIdentifier { return failed("There is already something else called Lid Agent in Applications.") }
+        // already approved by opening it, so skip the second Gatekeeper round
+        _ = run(["/bin/rm", "-rf", copy])
+        guard run(["/usr/bin/ditto", "--noqtn", Bundle.main.bundlePath, copy]).status == 0 else { return failed("Lid Agent could not be copied.") }
+        guard renamex_np(copy, Paths.bundle, old == nil ? 0 : UInt32(RENAME_SWAP)) == 0 else { return failed("Lid Agent could not be moved into place.") }
+        if old != nil { _ = run(["/bin/rm", "-rf", copy]) }
+        // open would just bring this copy forward
+        #if TESTING
+        _ = spawn(["/bin/sh", "-c", "sleep 0.5; exec \"$0\" --setup", Paths.hookBinary], .detached)
+        #else
+        _ = spawn(["/bin/sh", "-c", "sleep 0.5; exec /usr/bin/open \"$0\"", Paths.bundle], .detached)
+        #endif
+        quit()
+    }
+
+    @objc func setUp() {
         guard !busy else { return }
         busy = true
         button.isEnabled = false
         var lines = [CommandLink.install()]
-        if !Hooks.hostInstalled {
-            lines.append("\(HostAgent.product) is not installed yet. Run “lidagent setup” after installing it.")
-        } else {
-            switch Hooks.update(Hooks.merged) {
-            case .done: lines.append("\(HostAgent.product) hooks added. The previous settings.json was backed up.")
-            case .unchanged: lines.append("\(HostAgent.product) hooks were already in place.")
-            case .failed: lines.append("\(HostAgent.product) hooks were not added: settings.json could not be read or written.")
-            }
-        }
-        guard Self.needsPrivileges else { lines.append("No administrator access is needed on this Mac."); return finish(lines) }
-        guard let keys = readPowerSettings()?.keys, let cmd = backend.installCommand(keys: PowerKey.allCases.filter(keys.contains)) else {
+        let hosts = Host.found, broken = hosts.filter { $0.add() == .failed }, hooked = hosts.filter { h in !broken.contains { $0.id == h.id } }
+        if hosts.isEmpty { lines.append("No agent found yet. Lid Agent adds its hooks by itself the next time it opens after you install one.") }
+        if !hooked.isEmpty { lines.append("Works with " + Self.list(hooked.map(\.name)) + ".") }
+        if hooked.contains(where: { $0.id == "codex" }) { lines.append("Codex asks before it runs new hooks: type /hooks in Codex, or open Settings > Hooks in the app, and trust Lid Agent.") }
+        for h in broken { lines.append("\(h.name) was skipped: \((h.file as NSString).abbreviatingWithTildeInPath) is not plain JSON or cannot be written.") }
+        guard Self.needsAdmin else { lines.append("No administrator access is needed on this Mac."); return finish(lines) }
+        guard let keys = readPmset()?.keys, let cmd = backend.installCommand(keys: PowerKey.allCases.filter(keys.contains)) else {
             lines.append("Administrator access was not set up: this account or its power settings could not be read."); return finish(lines)
         }
         events.runAsync(cmd) { [self] status, out in
@@ -105,7 +131,7 @@ final class SetupWindow: NSObject, NSWindowDelegate {
     func windowShouldClose(_: NSWindow) -> Bool { !busy }
 
     func windowWillClose(_: Notification) {
-        if !Self.inApplications { exit(0) }
+        if !Self.inApplications { NSApp.terminate(nil) }
         let done = onClose
         onClose = nil
         soon { done?(self.finished) }

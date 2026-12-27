@@ -2,10 +2,10 @@ import Darwin
 import Foundation
 
 enum Paths {
-    static let bundle = "/Applications/Lid Agent.app"
-    static let hookBinary = bundle + "/Contents/MacOS/lidagent"
     #if TESTING
     static let home = ProcessInfo.processInfo.environment["LIDAGENT_TEST_HOME"]!
+    static let appDirs = [home + "/Applications"]
+    static let toolDirs = [userBin]
     static let dir = home + "/s"
     static let userBin = home + "/bin"
     static let sudoers = home + "/sudoers"
@@ -16,16 +16,25 @@ enum Paths {
     static let dir = home + "/Library/Application Support/LidAgent"
     static let userBin = home + "/.local/bin"
     static let binDirs = ["/usr/local/bin", userBin]
+    static let appDirs = ["/Applications", home + "/Applications"]
+    static let toolDirs = binDirs + ["/opt/homebrew/bin"]
     #endif
+    static let bundle = appDirs[0] + "/Lid Agent.app"
+    static let hookBinary = bundle + "/Contents/MacOS/lidagent"
     static let config = dir + "/config.kv"
     static let snapshot = dir + "/snapshot.kv"
-    static let socket = dir + "/ctl.sock"
+    static let socket: String = {
+        let path = dir + "/ctl.sock"
+        guard path.utf8.count > 103 else { return path }  // sun_path is no longer than that
+        var tmp = [CChar](repeating: 0, count: 1024)
+        confstr(_CS_DARWIN_USER_TEMP_DIR, &tmp, tmp.count)
+        return String(cString: tmp) + "lidagent.sock"
+    }()
     static let appLock = dir + "/app.lock"
     static let lifecycleLock = dir + "/lifecycle.lock"
 
     static func prepare() { mkdir(dir, 0o700); chmod(dir, 0o700) }
 
-    /// The real executable, also when launched through the CLI symlink.
     static let executable: String = {
         var size: UInt32 = 4096
         var raw = [CChar](repeating: 0, count: 4096)
@@ -36,7 +45,7 @@ enum Paths {
     }()
 }
 
-func atomicWrite(_ path: String, _ data: Data) -> Bool {
+func atomicWrite(_ path: String, _ data: Data, mode: mode_t = 0o600) -> Bool {
     let tmp = path + ".tmp.\(getpid())"
     unlink(tmp)
     let fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC, 0o600)
@@ -51,7 +60,7 @@ func atomicWrite(_ path: String, _ data: Data) -> Bool {
         }
         return true
     }
-    let synced = written && fsync(fd) == 0
+    let synced = written && fchmod(fd, mode) == 0 && fsync(fd) == 0
     close(fd)
     if synced && rename(tmp, path) == 0 { return true }
     unlink(tmp)
@@ -76,6 +85,7 @@ func writeKV(_ path: String, _ kv: [String: String]) -> Bool {
 struct Config {
     var efficiency = true, chime = true, efficiencyOnAC = false, setupDone = false
     var grace = 30, cutoff = 20, maxMinutes = 0
+    var hosts: Set<String> = []  // already offered hooks
 
     static func load() -> Config {
         let kv = readKV(Paths.config) ?? [:]
@@ -91,6 +101,7 @@ struct Config {
         c.grace = int("grace_seconds", 0...3600, 30)
         c.cutoff = int("low_battery_cutoff", 5...95, 20)
         c.maxMinutes = int("max_session_minutes", 0...10080, 0)
+        c.hosts = Set((kv["hosts"] ?? "").split(separator: ",").map(String.init))
         return c
     }
 
@@ -99,11 +110,11 @@ struct Config {
             "efficiency_mode": efficiency ? "1" : "0", "permission_chime": chime ? "1" : "0",
             "efficiency_on_ac": efficiencyOnAC ? "1" : "0", "setup_done": setupDone ? "1" : "0",
             "grace_seconds": "\(grace)", "low_battery_cutoff": "\(cutoff)", "max_session_minutes": "\(maxMinutes)",
+            "hosts": hosts.sorted().joined(separator: ","),
         ])
     }
 }
 
-/// Original values of every key Lid Agent may touch, and which ones it did touch.
 struct Snapshot {
     var original: [PowerKey: Int] = [:]
     var modified: Set<PowerKey> = []
@@ -127,7 +138,7 @@ struct Snapshot {
     }
 }
 
-/// Coalesced one-shot timer on the main run loop. Fires while a menu is open too.
+// common modes, so it also fires while a menu is open
 func after(_ seconds: Double, tolerance: Double, _ body: @escaping () -> Void) -> CFRunLoopTimer {
     #if TESTING
     let scale = ProcessInfo.processInfo.environment["LIDAGENT_TEST_TIMESCALE"].flatMap(Double.init) ?? 1
@@ -157,7 +168,6 @@ private func withCStrings<R>(_ s: [String], _ body: ([UnsafeMutablePointer<CChar
 
 enum SpawnMode { case detached, capture, inherit }
 
-/// posix_spawn with default signal handling and, except for `inherit`, no inherited descriptors.
 func spawn(_ argv: [String], _ mode: SpawnMode) -> (pid: pid_t, output: Int32, error: Int32) {
     var attr: posix_spawnattr_t?
     var fa: posix_spawn_file_actions_t?

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Behaviour tests against a -D TESTING build and a stand-in pmset. Changes no system setting.
-A few icons appear in the menu bar and one chime plays while it runs."""
+A few icons appear in the menu bar and one chime plays while it runs.
+TEST_ARCH=x86_64 runs the Intel build through Rosetta, TEST_FLAGS adds compiler flags such as -sanitize=address."""
 import json, os, re, shutil, signal, socket, subprocess, sys, tempfile, threading, time
 from concurrent.futures import ThreadPoolExecutor
 
@@ -9,6 +10,7 @@ T = os.path.realpath(tempfile.mkdtemp())
 APP = T + "/Lid Agent.app"; BIN = APP + "/Contents/MacOS/lidagent"
 ORIG = dict(SleepDisabled=0, lowpowermode=1, powernap=1)
 HOST = re.search(r'name = "(\w+)"', open(ROOT + "/Sources/HostAgent.swift").read())[1].lower()  # the agent whose hooks are installed
+SLOW = 4 if "TEST_ARCH" in os.environ or "TEST_FLAGS" in os.environ else 1  # translated or instrumented builds take longer
 fails, procs = [], []
 
 def sh(*a, **k): return subprocess.run(a, capture_output=True, text=True, **k)
@@ -17,12 +19,14 @@ def build():
     os.makedirs(APP + "/Contents/MacOS"); os.makedirs(APP + "/Contents/Resources")
     sdk = sh("xcrun", "--sdk", "macosx", "--show-sdk-path").stdout.strip()
     src = [f"{ROOT}/Sources/{f}" for f in os.listdir(ROOT + "/Sources")]
-    subprocess.run(["swiftc", "-D", "TESTING", "-target", "arm64-apple-macos13.0", "-sdk", sdk, "-default-isolation", "MainActor",
-                    "-Osize", "-whole-module-optimization", "-warnings-as-errors", *src, "-o", BIN], check=True)
+    subprocess.run(["swiftc", "-D", "TESTING", "-target", os.environ.get("TEST_ARCH", "arm64") + "-apple-macos12.0", "-sdk", sdk, "-default-isolation", "MainActor",
+                    "-Osize", "-whole-module-optimization", "-runtime-compatibility-version", "none", "-warnings-as-errors",
+                    *os.environ.get("TEST_FLAGS", "").split(), *src, "-o", BIN], check=True)
     for f in os.listdir(ROOT + "/build/resources"): shutil.copy(f"{ROOT}/build/resources/{f}", APP + "/Contents/Resources")
     plist = open(ROOT + "/Tools/Info.plist").read().replace("local.lidagent.app", "local.lidagent.test")
     open(APP + "/Contents/Info.plist", "w").write(plist)
     subprocess.run(["codesign", "--force", "--sign", "-", APP], check=True, capture_output=True)
+    t = time.time(); sh(BIN, "help", env=dict(os.environ, LIDAGENT_TEST_HOME=T)); print(f"info  first launch {time.time() - t:.1f}s")  # Rosetta translates it here
     # A program named like the host agent that runs a shell command, for the process lookup.
     open(T + "/c.c", "w").write("#include <stdlib.h>\nint main(int c,char**v){return system(v[1])>>8;}")
     subprocess.run(["cc", T + "/c.c", "-o", T + "/" + HOST], check=True)
@@ -49,7 +53,11 @@ class Mac:
         Mac.n += 1; s.h = f"{T}/{Mac.n}"; os.makedirs(s.h + "/s", 0o700); s.orig = dict(orig)
         s.write("pm", json.dumps(orig)); s.write("s/config.kv", "setup_done=1\n" + config + "\n"); s.battery()
         s.env = dict(os.environ, LIDAGENT_TEST_HOME=s.h, LIDAGENT_TEST_PMSET=T + "/pmset", LIDAGENT_TEST_TIMESCALE=scale)
-    def write(s, f, t): open(f"{s.h}/{f}", "w").write(t)
+    def kill(s, sig):
+        p = s.pid(); p > 0 and os.kill(p, sig)  # 0 would mean our own process group
+    def write(s, f, t):
+        os.makedirs(os.path.dirname(f"{s.h}/{f}"), exist_ok=True)
+        open(f"{s.h}/{f}", "w").write(t)
     def read(s, f): return open(f"{s.h}/{f}").read() if os.path.exists(f"{s.h}/{f}") else None
     def battery(s, ac=0, pct=80, thermal=0): s.write("battery", f"ac={ac}\npct={pct}\nmah=3500\nthermal={thermal}\n")
     def cli(s, *a, stdin=None): return sh(BIN, *a, env=s.env, input=stdin if stdin is not None else "")
@@ -72,7 +80,7 @@ class Mac:
     def pid(s): r = sh("lsof", "-t", s.h + "/s/app.lock").stdout.split(); return int(r[0]) if r else 0
 
 def wait(f, secs=6):
-    end = time.time() + secs
+    end = time.time() + secs * SLOW
     while time.time() < end:
         try:
             if f(): return True
@@ -177,23 +185,23 @@ def t_toggles():
     m.cli("chime", "--from-hook", stdin='{"notification_type":"permission_prompt"}'); ok("permission prompt chimes", m.ui()["sound"] == "true"); m.cli("restore")
 
 def t_recovery():
-    m = Mac("grace_seconds=1"); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); c = m.read("s/config.kv"); os.kill(m.pid(), signal.SIGKILL); time.sleep(.2)
+    m = Mac("grace_seconds=1"); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); c = m.read("s/config.kv"); m.kill(signal.SIGKILL); time.sleep(.2)
     ok("crash leaves the snapshot", m.read("s/snapshot.kv") and m.pm() == GUARD); m.cli("start", "--id", "b"); wait(lambda: m.pm() == GUARD); m.cli("done", "--id", "b")
     ok("next run restores the true originals", wait(lambda: not m.pid()) and m.pm() == m.orig and m.read("s/config.kv") == c, m.pm())
-    m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); os.kill(m.pid(), signal.SIGKILL); time.sleep(.2); r = m.cli("restore"); ok("CLI restore after a crash", r.returncode == 0 and m.pm() == m.orig, r)
-    m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); os.kill(m.pid(), signal.SIGTERM); ok("SIGTERM restores", wait(lambda: not m.pid()) and m.pm() == m.orig)
+    m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); m.kill(signal.SIGKILL); time.sleep(.2); r = m.cli("restore"); ok("CLI restore after a crash", r.returncode == 0 and m.pm() == m.orig, r)
+    m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); m.kill(signal.SIGTERM); ok("SIGTERM restores", wait(lambda: not m.pid()) and m.pm() == m.orig)
     m = Mac("grace_seconds=1", orig=dict(ORIG, lowpowermode=0)); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); m.cli("restore"); ok("Low Power Mode off stays off", m.pm() == m.orig, m.pm())
     m = Mac("grace_seconds=1", orig=dict(SleepDisabled=0, powermode=2, powernap=1)); m.cli("start", "--id", "a"); wait(lambda: m.pm().get("powermode") == 1); m.cli("restore"); ok("High Power 2 comes back", m.pm() == m.orig, m.pm())
 
 def t_early():
     # The session arrives before AppKit finishes launching; its snapshot must not be mistaken for a crash leftover.
     m = Mac("grace_seconds=1"); m.env["LIDAGENT_TEST_SLOWLAUNCH"] = "1"; m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); time.sleep(1.5)
-    ok("guard survives a slow launch", m.pm() == GUARD and "active" in m.ask("status"), m.pm()); os.kill(m.pid(), signal.SIGKILL); time.sleep(.2)
-    m.cli("start", "--id", "b"); time.sleep(1.5); ok("also right after a crash", m.pm() == GUARD, m.pm()); m.cli("restore"); ok("true originals restored", m.pm() == m.orig, m.pm())
+    ok("guard survives a slow launch", m.pm() == GUARD and "active" in m.ask("status"), m.pm()); m.kill(signal.SIGKILL); time.sleep(.2)
+    m.cli("start", "--id", "b"); time.sleep(1.5 if SLOW == 1 else 3); ok("also right after a crash", m.pm() == GUARD, m.pm()); m.cli("restore"); ok("true originals restored", m.pm() == m.orig, m.pm())
 
 def t_refused():
     m = Mac("grace_seconds=1"); m.write("deny", "disablesleep"); m.cli("start", "--id", "a"); time.sleep(.5)
-    ok("refused disablesleep deletes the snapshot", m.read("s/snapshot.kv") is None and m.pm() == m.orig, m.read("s/snapshot.kv")); ok("Admin needed shown", "Admin needed" in m.ask("energy"))
+    ok("refused disablesleep deletes the snapshot", wait(lambda: m.read("s/snapshot.kv") is None) and m.pm() == m.orig, m.read("s/snapshot.kv")); ok("Admin needed shown", "Admin needed" in m.ask("energy"))
     m.cli("done", "--id", "a"); time.sleep(.6); ok("warning is never hidden", m.ui()["hidden"] == "false"); wait(lambda: not m.pid())
     m.cli("start", "--id", "a"); time.sleep(.4); m.ask("toggle"); ok("click asks for admin and applies", wait(lambda: m.pm()["SleepDisabled"] == 1), m.pm()); m.write("deny", ""); m.cli("restore"); ok("restored", m.pm() == m.orig, m.pm())
     m.write("deny", "disablesleep admin"); m.cli("start", "--id", "a"); time.sleep(.4); m.ask("toggle"); ok("Admin cancelled shown", wait(lambda: "Admin cancelled" in m.ask("energy"))); ok("nothing left behind", m.pm()["SleepDisabled"] == 0 and m.read("s/snapshot.kv") is None)
@@ -265,7 +273,120 @@ def t_windows():
         m = Mac("grace_seconds=1"); m.write("s/config.kv", ""); m.env[env or "X"] = "1"; m.cli("setup")
         ok(f"{name} window opens", wait(lambda: m.ask("ping")) and wait(lambda: m.ask("shot") and m.read_size("window.png") > 1000, 4)); ok("nothing changed by opening it", m.pm() == m.orig and not os.path.exists(m.h + "/bin"))
         if os.environ.get("KEEP"): shutil.copy(m.h + "/window.png", f"{os.environ['KEEP']}/{name}.png")
-        os.kill(m.pid(), signal.SIGTERM)
+        m.kill(signal.SIGTERM)
+
+def installed(m):
+    """Puts a copy of the app where the hooks expect it, so they can be run for real."""
+    shutil.copytree(APP, m.h + "/Applications/Lid Agent.app"); m.env["LIDAGENT_TEST_INSTALLED"] = "1"; return m
+
+def fire(m, file, event, payload, name=None):
+    """Runs the installed hook commands for an event the way the agent does, and returns what they printed."""
+    j = json.loads(m.read(file)); hooks = j[name][event] if name else [h for g in j["hooks"][event] for h in g["hooks"]]
+    rs = [sh("sh", "-c", h["command"], env=m.env, input=json.dumps(payload)) for h in hooks]
+    return "".join(r.stdout + r.stderr + ("" if r.returncode == 0 else f"exit {r.returncode}") for r in rs)
+
+CODEX, GEMINI, ANTI = ".codex/hooks.json", ".gemini/settings.json", ".gemini/config/hooks.json"
+
+def t_vendors():
+    m = installed(Mac("grace_seconds=1", scale="0.05")); os.makedirs(m.h + "/.codex"); os.makedirs(m.h + "/.gemini/config"); mine = {"ui": {"theme": "x"}, "hooks": {"disabled": ["a"], "AfterAgent": [{"hooks": [{"type": "command", "command": "true"}]}]}}
+    m.write(GEMINI, json.dumps(mine)); m.cli("start", "--id", "a"); ok("hooks appear in all three", wait(lambda: all("lidagent" in (m.read(f) or "") for f in (CODEX, GEMINI, ANTI))))
+    m.cli("restore"); before = {f: m.read(f) for f in (CODEX, GEMINI, ANTI)}; m.cli("start", "--id", "a"); time.sleep(.8); ok("second launch changes nothing", all(m.read(f) == t for f, t in before.items())); m.cli("restore")
+    m.write("s/config.kv", "setup_done=1\ngrace_seconds=2\nhosts=codex,gemini,antigravity\n"); m.env["LIDAGENT_TEST_TIMESCALE"] = "1"
+    base = dict(session_id="c1", transcript_path=None, cwd="/", model="x", permission_mode="default")
+    out = fire(m, CODEX, "UserPromptSubmit", dict(base, hook_event_name="UserPromptSubmit", turn_id="t", prompt="hi")); ok("Codex prompt starts it, silently", "s:c1 " in m.ask("status") and "agent=ChatGPT" in m.ask("status") and out == "", (out, m.ask("status")))
+    fire(m, CODEX, "SubagentStart", dict(base, agent_id="w", agent_type="x")); fire(m, CODEX, "Stop", dict(base, stop_hook_active=False, last_assistant_message="ok")); s = m.ask("status"); ok("Codex subagent outlives the turn", "s:c1:w" in s and "s:c1 " not in s, s)
+    fire(m, CODEX, "SubagentStop", dict(base, agent_id="w")); ok("Codex ends", "session:" not in m.ask("status")); fire(m, CODEX, "UserPromptSubmit", base); fire(m, CODEX, "SubagentStart", dict(base, agent_id="w")); fire(m, CODEX, "Interrupt", base); ok("Codex interrupt ends everything", "session:" not in m.ask("status"), m.ask("status"))
+    fire(m, CODEX, "PermissionRequest", dict(base, tool_name="Bash")); ok("Codex approval chimes", m.ui()["sound"] == "true")
+    g = dict(session_id="g1", transcript_path="/x", cwd="/", timestamp="now"); out = fire(m, GEMINI, "BeforeAgent", dict(g, prompt="p" * 300000)); s = m.ask("status"); ok("Gemini CLI prompt starts it, silently", "s:g1 " in s and "agent=Gemini" in s and out == "", (out, s))
+    out = fire(m, GEMINI, "AfterAgent", dict(g, prompt="p", prompt_response="r" * 2000000, stop_hook_active=False)); ok("Gemini CLI long answer ends it", "session:" not in m.ask("status") and out == "", out)
+    fire(m, GEMINI, "Notification", dict(g, notification_type="ToolPermission", message="m")); t = json.loads(m.read(GEMINI)); ok("Gemini CLI timeouts are milliseconds", t["hooks"]["BeforeAgent"][0]["hooks"][0]["timeout"] == 10000 and t["ui"] == mine["ui"])
+    a = dict(conversationId="r", rootConversationId="r", hookEventName="PreInvocation"); ag = lambda e, **k: fire(m, ANTI, e, dict(a, **k), "lid-agent")
+    out = ag("PreInvocation", invocationNum=0); ok("Antigravity starts it and gets JSON", json.loads(out) == {} and "s:r " in m.ask("status") and "agent=Gemini" in m.ask("status"), out)
+    ag("PreInvocation", invocationNum=1); ag("PreInvocation", conversationId="sub"); s = m.ask("status"); ok("one session per conversation", s.count("session:") == 2 and "s:r:sub" in s, s)
+    ag("Stop", fullyIdle=False, terminationReason="NO_TOOL_CALL"); ok("a background command keeps it awake", "s:r " in m.ask("status")); ag("Stop", conversationId="sub", fullyIdle=True); out = ag("Stop", fullyIdle=True); ok("Antigravity ends", "session:" not in m.ask("status") and json.loads(out) == {}, m.ask("status"))
+    ok("quits and restores", wait(lambda: not m.pid()) and m.pm() == m.orig); shutil.rmtree(m.h + "/Applications"); ok("hooks stay quiet once the app is in the Trash", fire(m, CODEX, "UserPromptSubmit", base) + ag("Stop") == "")
+    r = m.cli("uninstall"); ok("uninstall puts every file back", json.loads(m.read(GEMINI)) == mine and m.read(CODEX) is None and m.read(ANTI) is None and not os.path.exists(m.h + "/.codex"), r)
+
+def t_adopt():
+    m = installed(Mac("grace_seconds=1", scale="0.03")); go = lambda: (m.cli("start", "--id", "a"), wait(lambda: m.ask("ui")), time.sleep(.7 if SLOW == 1 else 2), m.cli("restore"))
+    go(); ok("no agent, no files", not os.path.exists(m.h + "/.codex") and not os.path.exists(m.h + "/.gemini")); os.makedirs(m.h + "/Applications/ChatGPT.app"); os.makedirs(m.h + "/Applications/Gemini.app"); go()
+    ok("found by their apps later", "lidagent" in (m.read(CODEX) or "") and "lidagent" in (m.read(ANTI) or "") and m.read(GEMINI) is None); m.write(CODEX, "{}"); go(); ok("hooks removed by hand stay removed", m.read(CODEX) == "{}")
+    j = json.loads(m.read(ANTI)); j["lid-agent"]["enabled"] = False; j["lid-agent"]["Stop"] = []; j["mine"] = {"Stop": []}; m.write(ANTI, json.dumps(j)); go(); j = json.loads(m.read(ANTI)); ok("old hooks refreshed, off switch kept", j["lid-agent"]["enabled"] is False and j["lid-agent"]["Stop"] and j["mine"] == {"Stop": []}, j)
+    for name, text in dict(comments='{ // mine\n "a": 1 }', broken="{", array="[1]", hooks_text='{"hooks": "x"}', event_text='{"hooks": {"BeforeAgent": "x"}}', binary="\x00\x01").items():
+        m.write(GEMINI, text); m.write("s/config.kv", "setup_done=1\ngrace_seconds=1\n"); go(); r = m.cli("uninstall"); ok(f"unusual settings left alone: {name}", m.read(GEMINI) == text and r.returncode == 0, m.read(GEMINI))
+    m.write(GEMINI, " \n"); m.write("s/config.kv", "setup_done=1\n"); go(); ok("empty settings file is filled", "lidagent" in m.read(GEMINI)); m.cli("uninstall")
+    os.makedirs(m.h + "/dot"); m.write("dot/g.json", '{"n": 9007199254740993, "f": 0.1, "u": "é😀/", "z": null}'); os.path.exists(m.h + "/" + GEMINI) and os.unlink(m.h + "/" + GEMINI); os.symlink(m.h + "/dot/g.json", m.h + "/" + GEMINI); os.chmod(m.h + "/dot/g.json", 0o640); m.cli("status"); m.write("s/config.kv", "setup_done=1\n"); go(); j = json.loads(m.read(GEMINI))
+    ok("symlink, mode and odd values survive", os.path.islink(m.h + "/" + GEMINI) and oct(os.stat(m.h + "/dot/g.json").st_mode)[-3:] == "640" and (j["n"], j["f"], j["u"], j["z"]) == (9007199254740993, .1, "é😀/", None) and "hooks" in j, j)
+    m.cli("uninstall"); ok("still a symlink after uninstall", os.path.islink(m.h + "/" + GEMINI) and "hooks" not in json.loads(m.read(GEMINI)))
+    m = installed(Mac("grace_seconds=1", scale="0.03")); os.makedirs(m.h + "/.codex"); m.write(CODEX, "{}"); os.chmod(m.h + "/.codex", 0o500); m.cli("start", "--id", "a"); time.sleep(.7); ok("read-only folder: no crash, file intact", m.read(CODEX) == "{}" and m.pid()); os.chmod(m.h + "/.codex", 0o700); m.cli("restore")
+
+def t_bigprompt():
+    m = Mac("grace_seconds=1"); m.env["P"] = "x"; c = subprocess.Popen([T + "/" + HOST, f"cat '{m.h}/in' | '{BIN}' start --from-hook UserPromptSubmit --agent {HOST} --auto-pid; sleep 30"], env=m.env, start_new_session=True) if not m.write("in", json.dumps(dict(session_id="B", prompt="é" * 3000000))) else None; procs.append(c)
+    ok("6 MB prompt registers its session", wait(lambda: "s:B " in m.ask("status"), 4), m.ask("status")); m.hook("done", "Stop", "B"); ok("and its Stop ends it", wait(lambda: not m.pid()) and m.pm() == m.orig)
+    r = m.cli("start", "--from-hook", "UserPromptSubmit", "--agent", HOST, "--pid", str(c.pid), stdin="{}"); ok("input without a session id starts nothing", not m.pid() and r.returncode == 0)
+
+def t_crashstop():
+    m = Mac("grace_seconds=1"); m.hook("start", "UserPromptSubmit"); wait(lambda: m.pm() == GUARD); m.kill(signal.SIGKILL); time.sleep(.2); m.hook("done", "Stop")
+    ok("the agent's stop repairs a crash", m.pm() == m.orig and m.read("s/snapshot.kv") is None and not m.pid(), m.pm())
+
+def t_models():
+    m = Mac("grace_seconds=1"); m.write("battery", "none=1"); m.cli("start", "--id", "a"); time.sleep(.5); a = sh("pmset", "-g", "assertions").stdout
+    ok("desktop Mac: assertion, no pmset writes", f"pid {m.pid()}(" in a and not m.read("log") and "AC Power" in m.ask("energy"), m.read("log")); m.ask("toggle"); time.sleep(.5); m.cli("done", "--id", "a"); ok("desktop Mac quits", wait(lambda: not m.pid()) and m.pm() == m.orig)
+    for name, orig in {"no Low Power Mode": dict(SleepDisabled=0, powernap=1), "only sleep": dict(SleepDisabled=0), "older portable": dict(SleepDisabled=0, powernap=0, proximitywake=1), "sleep already off": dict(ORIG, SleepDisabled=1)}.items():
+        m = Mac("grace_seconds=1", orig=orig); m.cli("start", "--id", "a"); good = wait(lambda: m.pm()["SleepDisabled"] == 1); s = m.ask("energy"); m.ask("toggle"); time.sleep(.5); m.ask("toggle"); time.sleep(.5); m.cli("restore"); ok(f"{name}: guards and restores", good and "Admin" not in s and m.pm() == orig, (s, m.pm()))
+    m = Mac("grace_seconds=1"); m.write("battery", "ac=0\npct=\n"); m.cli("start", "--id", "a"); time.sleep(.4); ok("battery without readings", "Battery" in m.ask("energy") and m.pid()); m.cli("restore")
+    for name, body in {"fails": "exit 1", "is silent": "exit 0", "prints rubbish": "printf 'Battery Power:\\n lowpowermode x\\n \\377\\n powernap\\n'"}.items():
+        m = Mac("grace_seconds=1"); m.write("bad", "#!/bin/sh\n" + body); os.chmod(m.h + "/bad", 0o755); m.env["LIDAGENT_TEST_PMSET"] = m.h + "/bad"; m.cli("start", "--id", "a"); time.sleep(.5); ok(f"pmset {name}: no crash", "session:" in m.ask("status")); m.cli("done", "--id", "a"); ok(f"pmset {name}: still quits", wait(lambda: not m.pid()))
+
+def t_fuzz():
+    m = Mac("grace_seconds=2"); m.cli("start", "--id", "keep"); wait(lambda: m.pm() == GUARD); app = m.pid(); path = m.h + "/s/ctl.sock"
+    def raw(b, half=False):
+        c = socket.socket(socket.AF_UNIX); c.settimeout(3)
+        try: c.connect(path); c.sendall(b); half or c.shutdown(socket.SHUT_WR); return b"" if half else c.recv(4096)
+        except OSError: return b""
+        finally: c.close()
+    odd = [b"", b"{", b"[]", b"null", b"\xff" * 5000, b'"x"', json.dumps(["a"] * 9999).encode(), b"[" * 60000, b"x" * 200000]
+    odd += [json.dumps(dict(cmd=c, key=k, pid=p, grace=g, agent=a, all=1)).encode() for c, k, p, g, a in [("start", "z", 2**40, 0, 5), ("start", "z", -1, -9, "x"), ("start", "z", 0, 10**15, None), ("start", 7, 1, 1, "main"), ("start", "z", 1.5, "x", []), ("start", "z", 2**63, 1, "gemini"), ("limit", "nope", 1, 1, ""), ("limit", "", 1, 1, ""), ("done", "", 1, 1, ""), (None, None, None, None, None), ("shot", "", 1, 1, "")]]
+    for b in odd: raw(b)
+    with ThreadPoolExecutor(24) as ex: list(ex.map(lambda i: raw(os.urandom(i * 37 % 900), half=i % 5 == 0), range(300)))
+    ok("rubbish on the socket: still running", m.pid() == app and "id:keep" in m.ask("status"), m.ask("status")); raw(json.dumps(dict(cmd="done", key="z")).encode())
+    with ThreadPoolExecutor(12) as ex: list(ex.map(lambda i: (m.cli("start", "--id", str(i)), m.cli("done", "--id", str(i))), range(60)))
+    s = m.ask("status"); ok("60 parallel sessions come and go", s.count("session:") == 1 and m.pid() == app, s); m.cli("done", "--id", "keep"); ok("then quits and restores", wait(lambda: not m.pid()) and m.pm() == m.orig, m.pm())
+    for a in (["start"], ["done"], ["run"], ["start", "--pid"], ["start", "--pid", "99999999999"], ["start", "--id"], ["start", "--bogus"], ["done", "--grace", "x"], ["bogus"], ["chime"], ["status"], ["help"]): r = m.cli(*a); ok(f"odd arguments {a}", r.returncode in (0, 64), r)
+    ok("none of them started it", not m.pid()); m.write("s/config.kv", "grace_seconds=-5\nlow_battery_cutoff=999\nefficiency_mode=maybe\n=\n\x00=1\nsetup_done\n"); m.write("s/snapshot.kv", "disablesleep=9\nmodified_disablesleep=1\nmodified_powernap=1\ngarbage"); m.cli("start", "--id", "a"); ok("damaged config and snapshot are survived", wait(lambda: m.pm() == GUARD), m.pm()); m.cli("restore"); ok("and it still restores", m.pm() == m.orig, m.pm())
+
+def t_longhome():
+    m = Mac("grace_seconds=1"); deep = m.h + "/" + "d" * 90; os.makedirs(deep); [shutil.move(f"{m.h}/{f}", deep) for f in ("s", "pm", "battery")]; m.h = m.env["LIDAGENT_TEST_HOME"] = deep
+    m.cli("start", "--id", "a"); ok("home folder too long for a socket path", wait(lambda: m.pm() == GUARD) and "id:a" in m.cli("status").stdout, m.cli("status").stdout); m.cli("done", "--id", "a"); ok("quits", wait(lambda: not m.pid()) and m.pm() == m.orig)
+
+def t_install():
+    m = Mac("grace_seconds=9"); m.write("s/config.kv", "grace_seconds=9\n"); os.makedirs(m.h + "/Applications"); os.makedirs(m.h + "/.codex"); old = m.h + "/Applications/Lid Agent.app"; m.cli("setup"); wait(lambda: m.ask("ping")); first = m.pid()
+    ok("offers to move itself", "[Move to Applications]" in m.ask("message"), m.ask("message")); m.env["LIDAGENT_TEST_INSTALLED"] = "1"; m.ask("move")
+    ok("copy is installed and valid", wait(lambda: os.path.exists(old)) and sh("codesign", "--verify", "--strict", old).returncode == 0 and not os.path.exists(old + ".new")); ok("the copy opens, the first one quits", wait(lambda: m.pid() not in (0, first), 5) and sh("ps", "-o", "comm=", "-p", str(m.pid())).stdout.startswith(old), m.pid()); wait(lambda: m.ask("ping"))
+    m.kill(signal.SIGTERM); wait(lambda: not m.pid()); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); busy = m.pid(); m.env.pop("LIDAGENT_TEST_INSTALLED"); w = subprocess.Popen([BIN, "--setup"], env=m.env); procs.append(w); time.sleep(1.2)
+    ok("opening the disk image copy while it works shows a window", w.poll() is None); w.terminate(); w.wait(); ok("closing it leaves the guard alone", m.pm() == GUARD and m.pid() == busy and m.read("s/snapshot.kv")); m.cli("restore")
+    m.write("s/config.kv", "grace_seconds=9\n"); m.env["LIDAGENT_TEST_INSTALLED"] = "1"; m.cli("setup"); ok("setup names the agents it found", wait(lambda: "ChatGPT / Codex" in m.ask("message")), m.ask("message")); m.ask("set-up")
+    ok("setup hooks, links and explains Codex", wait(lambda: "/hooks" in m.ask("message")) and "lidagent" in (m.read(CODEX) or "") and os.path.islink(m.h + "/bin/lidagent"), m.ask("message")); m.kill(signal.SIGTERM); wait(lambda: not m.pid())
+    m.env.pop("LIDAGENT_TEST_INSTALLED"); shutil.rmtree(old); os.makedirs(old + ".new/left"); m.cli("setup"); wait(lambda: m.ask("ping")); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); m.env["LIDAGENT_TEST_INSTALLED"] = "1"; m.ask("move")
+    ok("moving while an agent works restores first, and clears a half copy", wait(lambda: m.pm() == m.orig) and wait(lambda: os.path.exists(old)) and not os.path.exists(old + "/left") and sh("codesign", "--verify", "--strict", old).returncode == 0, m.pm()); wait(lambda: m.pid() and m.ask("ping")); m.kill(signal.SIGTERM); wait(lambda: not m.pid())
+    shutil.rmtree(old); os.makedirs(old + "/Contents"); m.write("Applications/Lid Agent.app/keep", "x"); m.env.pop("LIDAGENT_TEST_INSTALLED"); m.cli("setup"); wait(lambda: m.ask("ping")); m.ask("move"); ok("never replaces something else", wait(lambda: "something else" in m.ask("message")) and m.read("Applications/Lid Agent.app/keep") == "x", m.ask("message")); m.kill(signal.SIGTERM)
+
+def t_killed():
+    m = Mac("grace_seconds=1"); ps = [sleeper() for _ in range(12)]; [m.cli("start", "--id", str(i), "--pid", str(p.pid)) for i, p in enumerate(ps)]
+    for p in ps[:11]: p.kill(); p.wait(); time.sleep(.05)
+    ok("agents killed one after another", wait(lambda: m.ask("status").count("session:") == 1), m.ask("status")); m.kill(signal.SIGTERM); ok("then SIGTERM still restores", wait(lambda: not m.pid()) and m.pm() == m.orig, m.pm())
+    m.cli("start", "--id", "x", "--pid", str(ps[11].pid)); wait(lambda: m.pm() == GUARD); ps[11].kill(); ps[11].wait(); ok("the last one ends it", wait(lambda: not m.pid()) and m.pm() == m.orig, m.pm())
+
+def t_soak():
+    m = Mac("grace_seconds=1"); m.cli("start", "--id", "keep"); wait(lambda: m.pm() == GUARD); p = str(m.pid()); path = m.h + "/s/ctl.sock"
+    def say(**k): c = socket.socket(socket.AF_UNIX); c.settimeout(5); c.connect(path); c.sendall(json.dumps(k).encode()); c.shutdown(socket.SHUT_WR); r = c.recv(99); c.close(); return r
+    def size(): return len(sh("lsof", "-p", p).stdout.splitlines()), int(sh("ps", "-o", "rss=", "-p", p).stdout) / 1024
+    def spin(n):
+        for i in range(n):
+            q = subprocess.Popen(["/bin/sleep", "9"]); say(cmd="start", key=f"s:{i}", pid=q.pid, agent="gemini"); say(cmd="toggle"); i % 2 or say(cmd="done", key=f"s:{i}"); q.kill(); q.wait()
+    spin(60); time.sleep(2); files, mem = size(); spin(240); ok("killed agents are all dropped", wait(lambda: m.ask("status").count("session:") == 1, 20), m.ask("status")[:300]); time.sleep(1); f2, mem2 = size()
+    ok(f"300 sessions: open files {files} -> {f2}, memory {mem:.0f} -> {mem2:.0f} MB", f2 <= files + 2 and mem2 < mem + 15, m.ask("status")[:300])
+    leaks = re.search(r"(\d+) leaks? for (\d+) total leaked bytes", sh("leaks", p).stdout); ok(f"leaks: {leaks and leaks[0]}", leaks and int(leaks[2]) < 20000); m.cli("done", "--id", "keep"); ok("still quits and restores", wait(lambda: not m.pid(), 9) and m.pm() == m.orig, (m.ask("status"), m.ask("energy"), len(m.read("log").splitlines()), m.pm()))
 
 def t_footprint():
     m = Mac(); m.cli("start", "--id", "a"); time.sleep(6); p = str(m.pid())
@@ -275,17 +396,20 @@ def t_footprint():
     th = len(sh("ps", "-M", p).stdout.strip().splitlines()) - 1; print(f"info  RSS {rss:.0f} MB, footprint {foot and foot[1]}, threads {th}, CPU {d:.2f}s in 8s"); names = sh("sample", p, "1", "-mayDie").stdout; ok("idle CPU ~0", d <= .02); ok("no socket or worker threads of ours", th <= 7 and "CFSocket" not in names); m.cli("restore")
 
 if __name__ == "__main__":
-    if sh("pgrep", "-f", "/Applications/Lid Agent.app/Contents/MacOS/lidagent").stdout: sys.exit("Run `lidagent restore` first: the installed app clamps the agent running these tests, which skews them.")
+    if sh("pgrep", "-f", "^/Applications/Lid Agent.app/Contents/MacOS/lidagent").stdout: sys.exit("Run `lidagent restore` first: the installed app clamps the agent running these tests, which skews them.")
     build(); only = sys.argv[1:]; todo = {}
     try:
         for n, f in list(globals().items()):
             if n.startswith("t_") and (not only or n[2:] in only): todo[n[2:]] = f
-        def go(n): threading.current_thread().name = n; todo[n]()
+        def go(n):
+            threading.current_thread().name = n
+            try: todo[n]()
+            except Exception as e: ok(f"finishes ({type(e).__name__} at line {e.__traceback__.tb_next.tb_lineno})", False, e)
         solo = [n for n in ("switches", "animation", "reduce", "footprint") if n in todo]  # these measure time
-        with ThreadPoolExecutor(5) as ex: list(ex.map(go, [n for n in todo if n not in solo]))
+        with ThreadPoolExecutor(8) as ex: list(ex.map(go, [n for n in todo if n not in solo]))
         for n in solo: go(n)
     finally:
         for p in procs: p.kill()
-        for x in sh("pgrep", "-f", BIN).stdout.split(): os.kill(int(x), signal.SIGTERM)
+        for x in sh("pgrep", "-f", "^" + T + "/").stdout.split(): os.kill(int(x), signal.SIGTERM)
         time.sleep(.5); shutil.rmtree(T, ignore_errors=True)
     print(f"\n{len(fails)} failed" + (": " + "; ".join(fails) if fails else "")); sys.exit(bool(fails))

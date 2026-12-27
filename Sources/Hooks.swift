@@ -1,103 +1,159 @@
 import Darwin
 import Foundation
 
-enum Hooks {
-    static let file = HostAgent.settingsDir + "/settings.json"
-    static let marker = "\"\(Paths.hookBinary)\""
-    static var hostInstalled: Bool { access(HostAgent.settingsDir, F_OK) == 0 }
+struct Hook {
+    let event, command: String
+    var matcher: String?
+    var timeout = 10
+    var background = false
+}
 
-    /// Checks the oldest host version found, so an event name it does not know is never written.
-    static func supportsInterrupt() -> Bool {
-        let fm = FileManager.default
-        let desktop = (try? fm.contentsOfDirectory(atPath: HostAgent.desktopVersions)) ?? []
-        let cli = (try? fm.contentsOfDirectory(atPath: HostAgent.cliVersions)) ?? []
-        func newest(_ v: [String]) -> String? {
-            v.filter { $0.first?.isNumber == true }.max { $0.compare($1, options: .numeric) == .orderedAscending }
-        }
-        let found = [newest(desktop), newest(cli)].compactMap { $0 }
-        return !found.isEmpty && found.allSatisfy { $0.compare("2.1.335", options: .numeric) != .orderedAscending }
+struct Host {
+    enum Outcome { case done, unchanged, failed }
+
+    let id, name, file: String
+    let traces: [String]
+    let hooks: [Hook]
+    var milliseconds = false
+    var named = false  // one block under our own key
+
+    var installed: Bool { traces.contains { access($0, F_OK) == 0 } }
+    static var found: [Host] { all.filter(\.installed) }
+
+    // MARK: Known hosts
+
+    static let all = [main, codex, gemini, antigravity]
+
+    private static func start(_ event: String, _ id: String) -> Hook { Hook(event: event, command: "start --from-hook \(event) --agent \(id) --auto-pid") }
+    private static func done(_ event: String, timeout: Int = 10) -> Hook { Hook(event: event, command: "done --from-hook \(event)", timeout: timeout) }
+    private static func apps(_ names: String...) -> [String] { names.flatMap { n in Paths.appDirs.map { "\($0)/\(n).app" } } }
+    private static func tool(_ name: String) -> [String] { Paths.toolDirs.map { $0 + "/" + name } }
+
+    private static let main = Host(
+        id: HostAgent.id, name: HostAgent.product, file: HostAgent.settingsDir + "/settings.json", traces: [HostAgent.settingsDir],
+        hooks: ["UserPromptSubmit", "SubagentStart"].map { start($0, HostAgent.id) }
+            + ["Stop", "StopFailure", "SubagentStop"].map { done($0) } + [done("SessionEnd", timeout: 5)]
+            + (HostAgent.knowsInterrupt ? [done("Interrupt")] : [])
+            + [Hook(event: "Notification", command: "chime --from-hook", matcher: "permission_prompt", background: true)])
+
+    // The ChatGPT app reads this file too. New hooks wait there until the user trusts them.
+    private static let codex: Host = {
+        var dir = Paths.home + "/.codex"
+        #if !TESTING
+        if let d = ProcessInfo.processInfo.environment["CODEX_HOME"], d.hasPrefix("/") { dir = d }
+        #endif
+        return Host(
+            id: "codex", name: "ChatGPT / Codex", file: dir + "/hooks.json", traces: [dir] + apps("ChatGPT", "Codex") + tool("codex"),
+            hooks: ["UserPromptSubmit", "SubagentStart"].map { start($0, "codex") }
+                + ["Stop", "SubagentStop"].map { done($0) } + ["SessionEnd", "Interrupt"].map { done($0, timeout: 3) }
+                + [Hook(event: "PermissionRequest", command: "chime --from-hook")])
+    }()
+
+    private static let gemini = Host(
+        id: "gemini", name: "Gemini CLI", file: Paths.home + "/.gemini/settings.json",
+        traces: [Paths.home + "/.gemini/settings.json"] + tool("gemini"),
+        hooks: [start("BeforeAgent", "gemini"), done("AfterAgent"), done("SessionEnd", timeout: 5),
+                Hook(event: "Notification", command: "chime --from-hook", matcher: "ToolPermission")],
+        milliseconds: true)
+
+    private static let antigravity = Host(
+        id: "antigravity", name: "Gemini / Antigravity", file: Paths.home + "/.gemini/config/hooks.json",
+        traces: ["config", "antigravity", "antigravity-cli", "antigravity-ide"].map { Paths.home + "/.gemini/" + $0 }
+            + apps("Gemini", "Antigravity", "Antigravity IDE") + tool("agy"),
+        hooks: [start("PreInvocation", "antigravity"), done("Stop")], named: true)
+
+    // MARK: Editing the settings file
+
+    private static let key = "lid-agent"
+
+    private func entry(_ h: Hook) -> [String: Any] {
+        // stay quiet if the app went to the Trash without an uninstall
+        var e: [String: Any] = ["type": "command", "command": "test ! -x \"\(Paths.hookBinary)\" || \"\(Paths.hookBinary)\" \(h.command)",
+                                "timeout": milliseconds ? h.timeout * 1000 : h.timeout]
+        if h.background { e["async"] = true }
+        return e
     }
 
-    static func wanted() -> [(event: String, matcher: String?, hook: [String: Any])] {
-        func h(_ args: String, _ timeout: Int = 10) -> [String: Any] { ["type": "command", "command": marker + " " + args, "timeout": timeout] }
-        var out: [(String, String?, [String: Any])] = [
-            ("UserPromptSubmit", nil, h("start --from-hook UserPromptSubmit --agent \(HostAgent.id) --auto-pid")),
-            ("SubagentStart", nil, h("start --from-hook SubagentStart --agent \(HostAgent.id) --auto-pid")),
-        ]
-        for e in ["Stop", "StopFailure", "SubagentStop", "SessionEnd"] + (supportsInterrupt() ? ["Interrupt"] : []) {
-            out.append((e, nil, h("done --from-hook \(e)", e == "SessionEnd" ? 5 : 10)))
-        }
-        out.append(("Notification", "permission_prompt", h("chime --from-hook").merging(["async": true]) { a, _ in a }))
-        return out
+    private static func isOurs(_ hook: [String: Any]) -> Bool {
+        guard let c = hook["command"] as? String else { return false }
+        return c.contains("/Lid Agent.app/Contents/MacOS/lidagent\"") && c.contains(" --from-hook")
     }
 
-    private static func load() -> [String: Any]? {
+    private func load() -> [String: Any]? {
         guard let d = FileManager.default.contents(atPath: file) else { return access(file, F_OK) == 0 ? nil : [:] }
+        if d.allSatisfy({ isspace(Int32($0)) != 0 }) { return [:] }
         return try? JSONSerialization.jsonObject(with: d) as? [String: Any]
     }
 
-    /// Removes our entries, and only containers that became empty because of it.
-    static func stripped(_ root: [String: Any]) -> [String: Any] {
+    func stripped(_ root: [String: Any]) -> [String: Any] {
         var root = root
-        guard var hooks = root["hooks"] as? [String: Any] else { return root }
-        for (event, v) in hooks {
-            guard let groups = v as? [[String: Any]] else { continue }
-            var touched = false
-            let kept = groups.compactMap { g -> [String: Any]? in
-                guard let list = g["hooks"] as? [[String: Any]] else { return g }
-                let rest = list.filter { !(($0["command"] as? String)?.hasPrefix(marker) ?? false) }
-                if rest.count == list.count { return g }
-                touched = true
-                if rest.isEmpty { return nil }
-                var g = g; g["hooks"] = rest
-                return g
+        if named { root[Self.key] = nil; return root }
+        guard var events = root["hooks"] as? [String: Any] else { return root }
+        for (event, value) in events {
+            guard let groups = value as? [[String: Any]] else { continue }
+            let kept = groups.compactMap { group -> [String: Any]? in
+                guard let list = group["hooks"] as? [[String: Any]] else { return group }
+                let rest = list.filter { !Self.isOurs($0) }
+                if rest.count == list.count { return group }
+                return rest.isEmpty ? nil : group.merging(["hooks": rest]) { $1 }
             }
-            if touched { hooks[event] = kept.isEmpty ? nil : kept }
+            if kept.isEmpty && !groups.isEmpty { events[event] = nil } else { events[event] = kept }
         }
-        root["hooks"] = hooks.isEmpty ? nil : hooks
+        root["hooks"] = events.isEmpty ? nil : events
         return root
     }
 
-    static func merged(_ root: [String: Any]) -> [String: Any]? {
+    func merged(_ root: [String: Any]) -> [String: Any]? {
+        if named {
+            var ours: [String: Any] = [:]
+            for h in hooks { ours[h.event] = [entry(h)] }
+            ours["enabled"] = (root[Self.key] as? [String: Any])?["enabled"]
+            return root.merging([Self.key: ours]) { $1 }
+        }
         var root = stripped(root)
         guard root["hooks"] == nil || root["hooks"] is [String: Any] else { return nil }
-        var hooks = root["hooks"] as? [String: Any] ?? [:]
-        for w in wanted() {
-            guard hooks[w.event] == nil || hooks[w.event] is [Any] else { return nil }
-            var group: [String: Any] = ["hooks": [w.hook]]
-            group["matcher"] = w.matcher
-            hooks[w.event] = (hooks[w.event] as? [Any] ?? []) + [group]
+        var events = root["hooks"] as? [String: Any] ?? [:]
+        for h in hooks {
+            guard events[h.event] == nil || events[h.event] is [Any] else { return nil }
+            var group: [String: Any] = ["hooks": [entry(h)]]
+            group["matcher"] = h.matcher
+            events[h.event] = (events[h.event] as? [Any] ?? []) + [group]
         }
-        root["hooks"] = hooks
+        root["hooks"] = events
         return root
     }
 
-    static func encode(_ root: [String: Any]) -> Data? {
-        (try? JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])).map { $0 + Data("\n".utf8) }
+    private static func same(_ a: [String: Any], _ b: [String: Any]) -> Bool { NSDictionary(dictionary: a).isEqual(to: b) }
+
+    var hooked: Bool { load().map { !Self.same($0, stripped($0)) } ?? false }
+    var upToDate: Bool {
+        guard let now = load(), let want = merged(now) else { return false }
+        return Self.same(now, want)
     }
 
-    static var installed: Bool {
-        guard let r = load(), let m = merged(r) else { return false }
-        return NSDictionary(dictionary: r).isEqual(to: m)
-    }
+    func add() -> Outcome { rewrite(merged) }
+    func remove() -> Outcome { access(file, F_OK) == 0 ? rewrite(stripped) : .unchanged }
 
-    enum Outcome { case done, unchanged, failed }
-
-    static func update(_ transform: ([String: Any]) -> [String: Any]?) -> Outcome {
-        guard let old = load(), let new = transform(old), let data = encode(new) else { return .failed }
-        if NSDictionary(dictionary: old).isEqual(to: new) { return .unchanged }
-        // Follow a symlinked settings file instead of replacing the link.
-        let real = realpath(file, nil).map { p in defer { free(p) }; return String(cString: p) } ?? file
-        if let before = FileManager.default.contents(atPath: real) {
+    private func rewrite(_ change: ([String: Any]) -> [String: Any]?) -> Outcome {
+        guard let old = load(), let new = change(old),
+              let json = try? JSONSerialization.data(withJSONObject: new, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]) else { return .failed }
+        if Self.same(old, new) { return .unchanged }
+        let fm = FileManager.default, dir = (file as NSString).deletingLastPathComponent
+        // dotfile setups symlink this, so write through the link
+        let target = realpath(file, nil).map { p in defer { free(p) }; return String(cString: p) } ?? file
+        if new.isEmpty && target == file {  // only ours was in it
+            unlink(file); rmdir(dir)
+            return .done
+        }
+        try? fm.createDirectory(atPath: dir, withIntermediateDirectories: true)
+        if let before = fm.contents(atPath: target), !old.isEmpty {
             let f = DateFormatter()
             f.locale = Locale(identifier: "en_US_POSIX"); f.dateFormat = "yyyyMMdd-HHmmss"
-            guard atomicWrite(HostAgent.settingsDir + "/settings.json.lidagent.\(f.string(from: Date())).bak", before) else { return .failed }
+            guard atomicWrite("\(file).lidagent.\(f.string(from: Date())).bak", before) else { return .failed }
         }
         var st = stat()
-        let existed = stat(real, &st) == 0
-        guard atomicWrite(real, data) else { return .failed }
-        if existed { chmod(real, st.st_mode & 0o777) }
-        return .done
+        let mode = stat(target, &st) == 0 ? st.st_mode & 0o777 : 0o600
+        return atomicWrite(target, json + Data("\n".utf8), mode: mode) ? .done : .failed
     }
 }
 

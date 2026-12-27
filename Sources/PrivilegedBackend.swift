@@ -6,7 +6,7 @@ enum PowerKey: String, CaseIterable {
     var isMode: Bool { self == .lowpowermode || self == .powermode }
 }
 
-/// The only pmset commands that exist in this app. 2 (High Power) is only ever used to put a snapshotted 2 back.
+// 2 is High Power, only ever written back
 func pmsetCommand(_ key: PowerKey, _ value: Int) -> [String]? {
     guard value == 0 || value == 1 || (value == 2 && key.isMode) else { return nil }
     #if TESTING
@@ -22,15 +22,12 @@ typealias PowerWrite = (key: PowerKey, value: Int)
 protocol PowerPrivilegeBackend {
     var name: String { get }
     var installed: Bool { get }
-    /// Never prompts.
     func set(_ key: PowerKey, _ value: Int) -> Bool
-    /// Commands that show the macOS administrator dialog. Only for explicit user actions.
     func elevatedCommand(for writes: [PowerWrite]) -> [String]
     func installCommand(keys: [PowerKey]) -> [String]?
     func uninstallCommand() -> [String]
 }
 
-/// NOPASSWD rules for exact single-key commands in /etc/sudoers.d/lidagent.
 struct SudoersBackend: PowerPrivilegeBackend {
     let name = "sudoers"
     var installed: Bool { access(Paths.sudoers, F_OK) == 0 }
@@ -46,9 +43,9 @@ struct SudoersBackend: PowerPrivilegeBackend {
 
     private func admin(_ script: String) -> [String] {
         #if TESTING
-        return ["/bin/sh", "-c", "export ADMIN=1; " + script]  // no dialog, no root: only the stand-in pmset reacts
+        return ["/bin/sh", "-c", "export ADMIN=1; " + script]
         #else
-        // The script travels as an argument, so nothing is ever quoted into AppleScript source.
+        // passed as an argument, never quoted into AppleScript
         ["/usr/bin/osascript", "-e", "on run argv", "-e",
          "do shell script (item 1 of argv) with prompt \"Lid Agent needs to change this Mac's sleep settings.\" with administrator privileges",
          "-e", "end run", script]
@@ -72,7 +69,7 @@ struct SudoersBackend: PowerPrivilegeBackend {
         let user = String(cString: pw.pointee.pw_name)
         guard !user.isEmpty, user.utf8.allSatisfy({ isalnum(Int32($0)) != 0 && $0 < 128 || $0 == 46 || $0 == 95 || $0 == 45 }) else { return nil }
         let lines = Self.rules(user: user, keys: keys).map { "'\($0)'" }.joined(separator: " ")
-        // sudo ignores file names containing a dot, so the temp file is inert until the rename.
+        // sudo skips names with a dot, so this is inert until renamed
         return admin("""
         /usr/bin/grep -Eq '^[#@]includedir[[:space:]]+/private/etc/sudoers\\.d' /private/etc/sudoers || exit 3
         umask 337
@@ -85,5 +82,5 @@ struct SudoersBackend: PowerPrivilegeBackend {
     func uninstallCommand() -> [String] { admin("/bin/rm -f \(Paths.sudoers)") }
 }
 
-// shortcut: only the sudoers backend exists; add an SMAppService one here once a signing certificate is available to test it.
+// SMAppService would be nicer, but needs a signing certificate
 let backend: any PowerPrivilegeBackend = SudoersBackend()

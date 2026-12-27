@@ -3,7 +3,6 @@ import Foundation
 
 // MARK: - Locks
 
-/// Advisory lock held until the process exits or `close`. Polls briefly instead of blocking forever.
 func lock(_ path: String, wait: Double) -> Int32? {
     Paths.prepare()
     let fd = open(path, O_CREAT | O_RDWR | O_CLOEXEC, 0o600)
@@ -51,7 +50,6 @@ private func setTimeout(_ fd: Int32, _ seconds: Double) {
 
 typealias Message = [String: Any]
 
-/// Sends one request to the running app. nil means no app answered.
 func request(_ m: Message, timeout: Double = 2) -> String? {
     let fd = newSocket()
     guard fd >= 0 else { return nil }
@@ -64,19 +62,18 @@ func request(_ m: Message, timeout: Double = 2) -> String? {
     return reply.isEmpty ? nil : reply
 }
 
-/// Listening side, driven by the main run loop.
 final class ControlSocket {
     private var cf: CFFileDescriptor?
     fileprivate let handler: (Message) -> String?
     init(_ handler: @escaping (Message) -> String?) { self.handler = handler }
 
     func open() -> Bool {
-        if request(["cmd": "ping"], timeout: 0.5) != nil { return false }  // a live instance owns it
+        if request(["cmd": "ping"], timeout: 0.5) != nil { return false }
         unlink(Paths.socket)
         let fd = newSocket()
         guard fd >= 0, withAddress({ bind(fd, $0, $1) }) == 0, chmod(Paths.socket, 0o600) == 0, listen(fd, 16) == 0 else { return false }
         _ = fcntl(fd, F_SETFL, O_NONBLOCK)
-        // CFFileDescriptor rather than CFSocket, which starts a thread of its own.
+        // CFSocket would start a thread of its own
         var ctx = CFFileDescriptorContext(version: 0, info: Unmanaged.passUnretained(self).toOpaque(), retain: nil, release: nil, copyDescription: nil)
         cf = CFFileDescriptorCreate(nil, fd, true, { cf, _, info in
             guard let info else { return }
@@ -124,8 +121,9 @@ final class Events {
         let cf = CFFileDescriptorCreate(nil, kq, false, { cf, _, info in
             guard let info else { return }
             let me = Unmanaged<Events>.fromOpaque(info).takeUnretainedValue()
-            CFFileDescriptorEnableCallBacks(cf, kCFFileDescriptorReadCallBack)
+            // drain first: rearmed with events pending, it never fires again
             MainActor.assumeIsolated { me.drain() }
+            CFFileDescriptorEnableCallBacks(cf, kCFFileDescriptorReadCallBack)
         }, &ctx)
         CFRunLoopAddSource(CFRunLoopGetMain(), CFFileDescriptorCreateRunLoopSource(nil, cf, 0), .commonModes)
         CFFileDescriptorEnableCallBacks(cf, kCFFileDescriptorReadCallBack)
@@ -138,7 +136,6 @@ final class Events {
         return kevent(kq, &e, 1, nil, 0, nil) == 0
     }
 
-    /// Runs `body` once when the process exits. Returns false if it is already gone.
     func onExit(_ pid: pid_t, _ body: @escaping () -> Void) -> Bool {
         guard exits[pid] != nil || add(UInt(pid), EVFILT_PROC, NOTE_EXIT) else { return false }
         exits[pid, default: []].append(body)
@@ -155,7 +152,6 @@ final class Events {
         }
     }
 
-    /// Runs a command without blocking the run loop, for the administrator dialog.
     @discardableResult
     func runAsync(_ argv: [String], _ done: @escaping (Int32, String) -> Void) -> pid_t {
         let p = spawn(argv, .capture)

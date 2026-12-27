@@ -38,20 +38,26 @@ struct Options {
 struct HookInput {
     var session, agent, notification: String?
     var tasks: [[String: Any]]?
+    var idle: Bool?
+    var wantsReply = false  // Antigravity expects JSON back
 
-    /// Reads at most 64 KB. Anything malformed is treated as empty.
     static func read() -> HookInput {
         var p = pollfd(fd: 0, events: Int16(POLLIN), revents: 0)
-        guard isatty(0) == 0, poll(&p, 1, 1000) > 0 else { return HookInput() }
-        let d = readAll(0, limit: 65537)
-        guard d.count <= 65536, let j = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { return HookInput() }
+        guard isatty(0) == 0, poll(&p, 1, 1000) > 0,
+              let j = try? JSONSerialization.jsonObject(with: readAll(0, limit: 64 << 20)) as? [String: Any] else { return HookInput() }
         func s(_ k: String) -> String? { (j[k] as? String).flatMap { $0.isEmpty || $0.utf8.count > 200 ? nil : $0 } }
-        return HookInput(session: s("session_id"), agent: s("agent_id"), notification: s("notification_type"), tasks: j["background_tasks"] as? [[String: Any]])
+        var h = HookInput(session: s("session_id"), agent: s("agent_id"), notification: s("notification_type"), tasks: j["background_tasks"] as? [[String: Any]])
+        if let conversation = s("conversationId") {
+            h.session = s("rootConversationId") ?? conversation
+            h.agent = h.session == conversation ? nil : conversation
+            h.idle = j["fullyIdle"] as? Bool
+            h.wantsReply = true
+        }
+        return h
     }
 }
 
-/// Nearest ancestor that is recognisably an AI agent. Shells are skipped; anything else ends the search.
-func agentAncestor() -> pid_t? {
+func findAgent() -> pid_t? {
     var pid = getppid()
     for _ in 0..<8 where pid > 1 {
         var buf = [CChar](repeating: 0, count: 4096)
@@ -63,7 +69,7 @@ func agentAncestor() -> pid_t? {
             pid = pid_t(info.pbi_ppid)
             continue
         }
-        let names = [HostAgent.id, "codex", "chatgpt", "openai", "gemini"]
+        let names = [HostAgent.id, "codex", "chatgpt", "openai", "gemini", "antigravity", "agy", "language_server"]
         let versioned = parts.count > 2 && parts[parts.count - 2] == "versions" && names.contains(parts[parts.count - 3])
         return versioned || ["node", "bun", "deno"].contains(base) || names.contains { base.hasPrefix($0) } ? pid : nil
     }
@@ -74,11 +80,10 @@ func agentAncestor() -> pid_t? {
 
 func launchApp() { _ = spawn([Paths.executable, "--background"], .detached) }
 
-/// Registers a session, starting the app if needed. Survives an instance that is just shutting down.
 func register(_ m: Message) {
     for _ in 0..<3 {
         if request(m) != nil { return }
-        guard let l = lock(Paths.appLock, wait: 3) else { continue }  // wait for a dying instance to finish restoring
+        guard let l = lock(Paths.appLock, wait: 3) else { continue }  // let a dying one finish restoring
         close(l)
         launchApp()
         for _ in 0..<60 {
@@ -90,8 +95,9 @@ func register(_ m: Message) {
 
 func start(_ o: Options) {
     let hook = o.fromHook ? HookInput.read() : HookInput()
-    let pid = o.pid ?? (o.autoPid ? agentAncestor() : nil)
-    guard let key = sessionKey(o, hook, pid) else { return }
+    defer { if hook.wantsReply { print("{}") } }
+    let pid = o.pid ?? (o.autoPid ? findAgent() : nil)
+    guard let key = keyFor(o, hook, pid) else { return }
     var m: Message = ["cmd": "start", "key": key, "agent": Agent.infer(o.agent ?? o.label).rawValue]
     if let pid, pid > 1 { m["pid"] = Int(pid) }
     let l = lock(Paths.lifecycleLock, wait: 1.9)
@@ -99,26 +105,35 @@ func start(_ o: Options) {
     if let l { close(l) }
 }
 
-func sessionKey(_ o: Options, _ h: HookInput, _ pid: pid_t?) -> String? {
+func keyFor(_ o: Options, _ h: HookInput, _ pid: pid_t?) -> String? {
     if let s = h.session { return "s:" + s + (h.agent.map { ":" + $0 } ?? "") }
     if let i = o.id { return "id:" + i }
+    if o.fromHook { return nil }  // its end would arrive under another key
     if let pid { return "pid:\(pid)" }
     return o.label.map { "label:" + $0 }
 }
 
 func done(_ o: Options) {
     var hook = o.fromHook ? HookInput.read() : HookInput()
+    defer { if hook.wantsReply { print("{}") } }
     var all = o.event == "SessionEnd" || o.event == "Interrupt"
     if all { hook.agent = nil }
     if o.event == "Stop", hook.agent == nil, let tasks = hook.tasks {
-        // Background agents wake the session again when they finish, so the turn is only paused.
+        // background agents wake it again, so this is only a pause
         if tasks.contains(where: { $0["agent_type"] != nil }) { return }
-        all = true  // nothing left in flight: clear subagents whose stop event never came
+        all = true  // also clears subagents that never reported back
     }
-    guard let key = sessionKey(o, hook, o.pid ?? (o.fromHook ? agentAncestor() : nil)) else { return }
+    guard let key = keyFor(o, hook, o.pid) else { return }
     let l = lock(Paths.lifecycleLock, wait: 1.9)
-    _ = request(["cmd": "done", "key": key, "all": all])
-    if let l { close(l) }
+    defer { if let l { close(l) } }
+    if hook.idle == false {
+        // something still runs and will wake the agent, unless it is a dev server
+        _ = request(["cmd": "limit", "key": key, "minutes": 30])
+    } else if request(["cmd": "done", "key": key, "all": all || (hook.idle == true && hook.agent == nil)]) == nil, access(Paths.snapshot, F_OK) == 0,
+              let free = lock(Paths.appLock, wait: 0) {
+        _ = PowerManager.restore()  // the app died while guarding
+        close(free)
+    }
 }
 
 nonisolated(unsafe) var child: pid_t = 0
@@ -131,7 +146,7 @@ func runCommand(_ o: Options) -> Int32 {
         return p.error == ENOENT ? 127 : 126
     }
     child = p.pid
-    // Ctrl-C at a terminal reaches the child directly; everything else is passed on.
+    // Ctrl-C at a terminal already reaches the child
     for s in [SIGTERM, SIGHUP, SIGUSR1, SIGUSR2] { signal(s) { kill(child, $0) } }
     for s in [SIGINT, SIGQUIT] { signal(s) { if isatty(0) == 0 { kill(child, $0) } } }
     let name = (o.command[0] as NSString).lastPathComponent
@@ -151,7 +166,7 @@ func printStatus() {
     print(request(["cmd": "status"]) ?? "state: not running")
     print("backend: \(backend.name) (\(backend.installed ? "installed" : "not installed"))")
     print("efficiency_mode=\(c.efficiency ? "on" : "off") permission_chime=\(c.chime ? "on" : "off") grace=\(c.grace)s cutoff=\(c.cutoff)% efficiency_on_ac=\(c.efficiencyOnAC ? "on" : "off")")
-    let p = readPowerSettings() ?? [:]
+    let p = readPmset() ?? [:]
     print("SleepDisabled=\(p[.disablesleep] ?? 0)  battery settings: " + PowerKey.allCases.filter { $0 != .disablesleep }.compactMap { k in p[k].map { "\(k.rawValue)=\($0)" } }.joined(separator: " "))
     if access(Paths.snapshot, F_OK) == 0 { print("snapshot: present") }
     guard let b = Battery.read() else { return print("power: AC (no battery), \(thermalName(thermalState()))") }
@@ -175,7 +190,7 @@ func restore() -> Bool {
 func uninstall() -> Int32 {
     guard restore() else { return 1 }
     if backend.installed, run(backend.uninstallCommand()).status != 0 { print("Kept \(Paths.sudoers): administrator access was declined."); return 1 }
-    if Hooks.hostInstalled, Hooks.update(Hooks.stripped) == .failed { print("Could not edit \(Hooks.file); remove the Lid Agent hooks by hand.") }
+    for h in Host.all where h.remove() == .failed { print("Could not edit \(h.file). Remove the Lid Agent hooks there by hand.") }
     CommandLink.remove()
     #if !TESTING
     CFPreferencesSetMultiple(nil, CFPreferencesCopyKeyList("local.lidagent.app" as CFString, kCFPreferencesCurrentUser, kCFPreferencesAnyHost),
@@ -191,11 +206,12 @@ func uninstall() -> Int32 {
 nonisolated(unsafe) var app: AppController!
 
 func runApp(background: Bool) -> Never {
-    // Held for the life of the process, so two instances can never fight over the snapshot.
-    guard lock(Paths.appLock, wait: background ? 1 : 0) != nil else { exit(0) }
+    let owner = lock(Paths.appLock, wait: background ? 1 : 0) != nil
+    // run from the disk image while the installed one works: only offer to install
+    guard owner || (!background && !SetupWindow.inApplications) else { exit(0) }
     chdir("/")
-    app = AppController(background: background)
-    guard app.listen() else { exit(1) }
+    app = AppController(background: background, owner: owner)
+    guard !owner || app.listen() else { exit(1) }
     let ns = NSApplication.shared
     ns.setActivationPolicy(.accessory)
     ns.delegate = app
@@ -210,7 +226,7 @@ case "start": if let o = Options(args[2...]) { start(o) }
 case "done": if let o = Options(args[2...]) { done(o) }
 case "chime":
     let kind = args.contains("--from-hook") ? HookInput.read().notification : nil
-    if kind == nil || kind == "permission_prompt" { _ = request(["cmd": "chime"]) }
+    if kind == nil || kind == "permission_prompt" || kind == "ToolPermission" { _ = request(["cmd": "chime"]) }
 case "run":
     guard let o = Options(args[2...]) else { print(usage); exit(64) }
     exit(runCommand(o))
@@ -226,7 +242,6 @@ case "--setup":
 case "help", "--help", "-h": print(usage)
 case "" where isatty(0) != 0: print(usage)
 default:
-    // Finder and `open` launch without arguments we know.
     if args.count > 1 && !args[1].hasPrefix("-") { print(usage); exit(64) }
     runApp(background: false)
 }
