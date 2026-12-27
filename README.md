@@ -1,0 +1,60 @@
+# Lid Agent
+
+A tiny macOS menu bar app that keeps your Mac awake while an AI agent is working, even with the lid closed on battery. When the agent finishes, it puts your sleep settings back and quits.
+
+- **Automatic:** starts when an agent starts working, and quits about 30 seconds after it finishes.
+- **Low power:** on battery it uses Low Power Mode and moves the agent to the efficiency cores. You can turn this off in the menu.
+- **Nothing left running:** no background service, login item, analytics or updater.
+- **Safe exits:** stops at 20% battery or when the Mac gets critically hot. After a crash, the next launch restores your settings.
+
+The agents it supports are listed in [credit.md](credit.md).
+
+## Requirements
+
+An Apple silicon Mac with macOS 13 or later. So far it has only been tested on one M5 MacBook with macOS 27.2.
+
+## Install
+
+1. Download `Lid.Agent.dmg` from Releases, open it, and drag Lid Agent into Applications.
+2. Open it. The app isn't notarized, so macOS blocks it the first time: go to **System Settings > Privacy & Security** and click **Open Anyway**.
+3. Click **Set Up Lid Agent** and enter your password.
+
+Setup does three things:
+
+- adds hooks to your agent's settings file, after saving a backup
+- links the `lidagent` command into `/usr/local/bin` or `~/.local/bin`
+- adds `/etc/sudoers.d/lidagent`, which lets your account run a few exact `pmset` commands without a password: `disablesleep`, `powernap` and the power mode setting
+
+## Commands
+
+```
+lidagent run -- <command>    keep the Mac awake while a command runs
+lidagent status              what it is doing now
+lidagent restore             put the original power settings back and quit
+lidagent uninstall           remove the hooks, the sudoers file and the command
+```
+
+For any other tool, use `lidagent start --id NAME` and `lidagent done --id NAME`.
+
+## Good to know
+
+- Don't put a working Mac in a bag with the lid closed. It can get hot.
+- After a power cut or kernel panic while it is working, sleep stays off until you open Lid Agent, run `lidagent restore`, or run `sudo pmset -a disablesleep 0`.
+- With Efficiency Mode off, Low Power Mode is turned off while an agent works on battery, then restored.
+- After first use, `pmset -g custom` may list an extra `SleepServices` line. macOS adds it when Power Nap changes.
+- Closed-lid use has been tested on battery, but not yet while plugged in.
+
+## Build
+
+Needs only the Xcode Command Line Tools:
+
+```
+./build-dmg.sh
+python3 Tests/run.py
+```
+
+The tests use a stand-in for `pmset` and change no system settings. Quit an installed Lid Agent first with `lidagent restore`.
+
+## License
+
+[MIT](LICENSE)
