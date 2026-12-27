@@ -33,6 +33,7 @@ def build():
     open(T + "/pmset", "w").write(f"""#!/usr/bin/env python3
 import json, os, sys
 H = os.environ["LIDAGENT_TEST_HOME"]; a = sys.argv[1:]; s = json.load(open(H + "/pm"))
+if a[0] == "-g" and os.path.exists(H + "/unreadable"): sys.exit(1)
 if a == ["-g"]: print("System-wide power settings:\\n SleepDisabled\\t\\t%d" % s["SleepDisabled"])
 elif a == ["-g", "custom"]:
     print("Battery Power:"); [print(" %s  %d" % (k, v)) for k, v in s.items() if k != "SleepDisabled"]
@@ -67,7 +68,7 @@ class Mac:
     def ask(s, cmd):
         c = socket.socket(socket.AF_UNIX); c.settimeout(3)
         try:
-            c.connect(s.h + "/s/ctl.sock"); c.sendall(json.dumps({"cmd": cmd}).encode()); c.shutdown(socket.SHUT_WR)
+            c.connect(s.h + "/s/ctl.sock"); c.sendall(json.dumps({"cmd": cmd}).encode())
             out = b""
             while d := c.recv(65536): out += d
             return out.decode()
@@ -105,7 +106,7 @@ def t_lifecycle():
     ok("snapshot 0600 in 0700", oct(os.stat(m.h + "/s/snapshot.kv").st_mode)[-3:] == "600" and oct(os.stat(m.h + "/s").st_mode)[-3:] == "700")
     a = sh("pmset", "-g", "assertions").stdout
     ok("idle-sleep assertion only", re.search(rf"pid {m.pid()}\(.*PreventUserIdleSystemSleep", a) and not re.search(rf"pid {m.pid()}\(.*Display", a))
-    u = m.ui(); ok("template icon, 36x18, alpha 1", "menu" in u["image"] and u["template"] == "true" and "36.0, 18.0" in u["size"] and u["alpha"] == "1.0", u)
+    u = m.ui(); ok("template icon, 36x18, alpha 1", u["image"] == "menu-main" and u["template"] == "true" and "36.0, 18.0" in u["size"] and u["alpha"] == "1.0", u)
     t = time.time(); r = m.hook("done", "Stop", background_tasks=[]); ok(f"warm hook fast ({time.time()-t:.2f}s)", r.returncode == 0 and time.time() - t < 0.5)
     ok("icon fades out", wait(lambda: m.ui()["hidden"] == "true", 2), m.ui())
     ok("still guarding in grace", m.pm() == GUARD and m.pid())
@@ -126,8 +127,9 @@ def t_subagents():
 def t_agents():
     m = Mac()
     for i, (l, shown) in enumerate([(HOST, HOST.title()), ("chatgpt", "ChatGPT"), ("gemini", "Gemini"), ("codex", "ChatGPT")]):
-        m.cli("start", "--label", l, "--id", str(i)); ok(f"menu names {l}", shown in m.ask("energy").split("|")[1], m.ask("energy"))
-    m.cli("done", "--id", "3"); m.cli("done", "--id", "1"); m.cli("done", "--id", "2"); ok("only the remaining agent is named", f"· {HOST.title()} active" in m.ask("energy"), m.ask("energy"))
+        m.cli("start", "--label", l, "--id", str(i)); ok(f"menu names {l}", shown in m.ask("energy").split("|")[1], m.ask("energy")); ok(f"icon shows {l}", m.ui()["image"] == "menu-" + {HOST: "main", "codex": "chatgpt"}.get(l, l), m.ui())
+    m.cli("start", "--id", "9"); ok("other tools get the plain badge", m.ui()["image"] == "menu-generic", m.ui()); m.cli("done", "--id", "9")
+    m.cli("done", "--id", "3"); m.cli("done", "--id", "1"); m.cli("done", "--id", "2"); ok("only the remaining agent is named", f"· {HOST.title()} active" in m.ask("energy") and m.ui()["image"] == "menu-main", m.ask("energy"))
     m.cli("restore"); ok("restore quits and restores", not m.pid() and m.pm() == m.orig)
 
 def t_refcount():
@@ -206,6 +208,21 @@ def t_refused():
     m.cli("start", "--id", "a"); time.sleep(.4); m.ask("toggle"); ok("click asks for admin and applies", wait(lambda: m.pm()["SleepDisabled"] == 1), m.pm()); m.write("deny", ""); m.cli("restore"); ok("restored", m.pm() == m.orig, m.pm())
     m.write("deny", "disablesleep admin"); m.cli("start", "--id", "a"); time.sleep(.4); m.ask("toggle"); ok("Admin cancelled shown", wait(lambda: "Admin cancelled" in m.ask("energy"))); ok("nothing left behind", m.pm()["SleepDisabled"] == 0 and m.read("s/snapshot.kv") is None)
     m.write("deny", ""); m.cli("restore")
+
+def t_dialog():
+    # An administrator dialog is on screen while something else happens.
+    def asking(cfg="grace_seconds=1"):
+        m = Mac(cfg); m.write("deny", "disablesleep"); m.write("dialog", ""); m.cli("start", "--id", "a"); time.sleep(.5); m.ask("toggle"); time.sleep(.8); return m
+    m = asking("grace_seconds=9"); m.battery(pct=15); m.ask("poke"); ok("low battery quits even with the dialog open", wait(lambda: not m.pid(), 3) and m.pm() == m.orig, m.ask("energy")); m.cli("restore"); os.unlink(m.h + "/dialog")
+    m = asking("grace_seconds=9"); m.cli("done", "--id", "a"); m.ask("reopen"); time.sleep(.5); os.path.exists(m.h + "/dialog") and os.unlink(m.h + "/dialog"); time.sleep(.8)
+    ok("a dialog left over from a finished agent changes nothing", m.pm() == m.orig, (m.pm(), m.read("s/snapshot.kv"))); m.cli("restore")
+    m = Mac("grace_seconds=1"); m.write("deny", "disablesleep"); m.write("unreadable", ""); m.cli("start", "--id", "a"); time.sleep(.5); m.ask("toggle"); time.sleep(1); os.unlink(m.h + "/unreadable")
+    ok("no change when the originals could not be read", m.pm() == m.orig, m.pm()); m.cli("restore")
+
+def t_grace():
+    m = Mac("grace_seconds=1"); m.cli("run", "--grace", "60", "--", "sleep", "1"); ok("run --grace holds on", not wait(lambda: not m.pid(), 2 / SLOW)); m.cli("start", "--id", "a"); m.cli("done", "--id", "a"); ok("but not for the next agent", wait(lambda: not m.pid(), 5) and m.pm() == m.orig, m.ask("status")); m.cli("restore")
+    m = Mac("grace_seconds=1"); m.write("s/config.kv", "grace_seconds=1\n"); m.env["LIDAGENT_TEST_INSTALLED"] = "1"; m.cli("setup"); wait(lambda: m.ask("ping")); app = m.pid(); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); m.cli("done", "--id", "a")
+    ok("setup window stays open when an agent finishes, sleep settings go back", wait(lambda: m.pm() == m.orig) and not wait(lambda: m.pid() != app, 2 / SLOW) and "[" in m.ask("message"), (m.pid(), app, m.pm())); m.cli("restore")
 
 def t_animation():
     m = Mac("grace_seconds=4"); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); time.sleep(.3); m.cli("done", "--id", "a"); peak = 0; low = 9; op = 1; t = time.time(); end = 0
@@ -379,7 +396,7 @@ def t_killed():
 
 def t_soak():
     m = Mac("grace_seconds=1"); m.cli("start", "--id", "keep"); wait(lambda: m.pm() == GUARD); p = str(m.pid()); path = m.h + "/s/ctl.sock"
-    def say(**k): c = socket.socket(socket.AF_UNIX); c.settimeout(5); c.connect(path); c.sendall(json.dumps(k).encode()); c.shutdown(socket.SHUT_WR); r = c.recv(99); c.close(); return r
+    def say(**k): c = socket.socket(socket.AF_UNIX); c.settimeout(5); c.connect(path); c.sendall(json.dumps(k).encode()); r = c.recv(99); c.close(); return r
     def size(): return len(sh("lsof", "-p", p).stdout.splitlines()), int(sh("ps", "-o", "rss=", "-p", p).stdout) / 1024
     def spin(n):
         for i in range(n):

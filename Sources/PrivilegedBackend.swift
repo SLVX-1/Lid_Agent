@@ -43,7 +43,7 @@ struct SudoersBackend: PowerPrivilegeBackend {
 
     private func admin(_ script: String) -> [String] {
         #if TESTING
-        return ["/bin/sh", "-c", "export ADMIN=1; " + script]
+        return ["/bin/sh", "-c", "export ADMIN=1; while [ -e \"$LIDAGENT_TEST_HOME/dialog\" ]; do sleep 0.05; done; " + script]
         #else
         // passed as an argument, never quoted into AppleScript
         ["/usr/bin/osascript", "-e", "on run argv", "-e",

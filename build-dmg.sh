@@ -18,7 +18,7 @@ for s in 16 32 128 256 512; do
   sips -z $((s*2)) $((s*2)) "$W/icon.png" --out "$W/AppIcon.iconset/icon_${s}x${s}@2x.png" >/dev/null
 done
 iconutil -c icns "$W/AppIcon.iconset" -o "$RES/AppIcon.icns"
-"$W/icons" template Assets/menu-bar-icon.webp "$RES/menu"
+for f in Assets/menu-*.webp; do "$W/icons" template "$f" "$RES/$(basename "$f" .webp)"; done
 
 echo "== Compile"
 BIN="$APP/Contents/MacOS/lidagent"

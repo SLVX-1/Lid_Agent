@@ -18,4 +18,4 @@ Only Claude Code has been tested with the real program. The others were tested w
 
 ## Trademarks
 
-Claude is a trademark of Anthropic. ChatGPT and Codex are trademarks of OpenAI. Gemini and Antigravity are trademarks of Google. Mac and macOS are trademarks of Apple. Lid Agent is an independent project and is not affiliated with or endorsed by any of them. The MIT license covers the code, not these names.
+Claude is a trademark of Anthropic. ChatGPT and Codex are trademarks of OpenAI. Gemini and Antigravity are trademarks of Google. Mac, macOS and the Apple logo are trademarks of Apple. The menu bar icons show these companies' logos only to say which agent is working. Lid Agent is an independent project and is not affiliated with or endorsed by any of them. The MIT license covers the code, not these names or logos.

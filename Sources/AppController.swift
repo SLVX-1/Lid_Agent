@@ -147,6 +147,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             return "ok"
         #if TESTING
         case "poke": powerChanged(); thermalChanged(); return "ok"
+        case "reopen": soon { _ = self.applicationShouldHandleReopen(NSApp, hasVisibleWindows: false) }; return "ok"
         case "toggle": soon { self.toggleEfficiency() }; return "ok"
         case "stop": soon { self.stopAndQuit() }; return "ok"
         case "ui": return ui.debug()
@@ -165,7 +166,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func start(_ key: String, _ agent: Agent, _ pid: pid_t?, _ grace: Int?) -> String {
         if let b = Battery.read(), b.atCutoff(config.cutoff) {
-            if !opened && sessions.isEmpty { soon { self.shutDown(interactive: false) } }
+            if !opened && sessions.isEmpty && setup == nil { soon { self.shutDown(interactive: false) } }
             return "paused"
         }
         if sessions[key] != nil, sessions[key]!.pid != pid { drop(key) }
@@ -180,6 +181,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         // nothing to watch, so a killed terminal would hold the Mac awake for hours
         expire(key, minutes: config.maxMinutes > 0 ? config.maxMinutes : (pid == nil ? 180 : 0))
+        if phase != .active { customGrace = nil }  // an earlier command asked for it, not this one
         if let grace { customGrace = max(0, grace) }
         opened = false
         cancelGrace()
@@ -218,15 +220,20 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func enterGrace() {
         phase = .grace
-        graceTimer = after(Double(customGrace ?? config.grace), tolerance: 1.5) { [weak self] in self?.shutDown(interactive: false) }
+        graceTimer = after(Double(customGrace ?? config.grace), tolerance: 1.5) { [weak self] in
+            guard let self else { return }
+            if setup == nil { return shutDown(interactive: false) }
+            standDown(); opened = true  // never close the setup window under the user
+        }
     }
 
     private func cancelGrace() {
         if let t = graceTimer { CFRunLoopTimerInvalidate(t); graceTimer = nil }
     }
 
-    // opened during the grace period: stay, but stop guarding
+    // stay open, but stop guarding
     private func standDown() {
+        if dialog > 0 { kill(dialog, SIGKILL) }  // approved now, it would turn sleep off for nobody
         clamps.enabled = false
         power.releaseAssertion()
         if !PowerManager.restore().isEmpty { note = .needed }
@@ -235,10 +242,11 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     func reconcile(interactive: Bool = false) {
-        guard phase == .active || phase == .grace, !elevating else { return }
+        guard phase == .active || phase == .grace else { return }
         power.holdAssertion()
         guard let b = Battery.read() else { updateClamps(onBattery: false); return }  // desktops only need the assertion
         if b.atCutoff(config.cutoff) { shutDown(interactive: false); return }
+        guard !elevating else { return }
         lastPower = (b.onAC, false)
         power.begin(b)
         var want: [PowerWrite] = [(.disablesleep, 1)]
@@ -259,9 +267,9 @@ final class AppController: NSObject, NSApplicationDelegate {
     }
 
     private func elevate(_ writes: [PowerWrite], restoring: Bool, then: ((Bool) -> Void)? = nil) {
+        guard restoring || power.willElevate(writes) else { return }
         elevating = true
         ui.closeMenu()
-        if !restoring { power.willElevate(writes) }
         dialog = events.runAsync(backend.elevatedCommand(for: writes)) { [self] status, _ in
             elevating = false
             dialog = 0

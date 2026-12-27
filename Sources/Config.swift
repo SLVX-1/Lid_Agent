@@ -201,13 +201,14 @@ func spawn(_ argv: [String], _ mode: SpawnMode) -> (pid: pid_t, output: Int32, e
     return (rc == 0 ? pid : -1, pipeFD[0], rc)
 }
 
-func readAll(_ fd: Int32, limit: Int = 1 << 20) -> Data {
+func readAll(_ fd: Int32, limit: Int = 1 << 20, until complete: (Data) -> Bool = { _ in false }) -> Data {
     var out = Data(), buf = [UInt8](repeating: 0, count: 8192)
     while out.count < limit {
         let n = read(fd, &buf, buf.count)
         if n < 0 && errno == EINTR { continue }
         if n <= 0 { break }
         out.append(contentsOf: buf[0..<n])
+        if complete(out) { break }
     }
     return out
 }

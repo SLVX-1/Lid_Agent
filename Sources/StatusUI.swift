@@ -38,11 +38,11 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         return i
     }
 
-    private lazy var image: NSImage? = {
-        let i = NSImage(named: "menu") ?? NSImage(systemSymbolName: "bolt.shield", accessibilityDescription: nil)
+    private func image(_ agent: Agent) -> NSImage? {
+        let i = NSImage(named: "menu-" + agent.rawValue) ?? NSImage(systemSymbolName: "bolt.shield", accessibilityDescription: nil)
         i?.isTemplate = true
         return i
-    }()
+    }
 
     private var reduceMotion: Bool {
         #if TESTING
@@ -70,7 +70,8 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         item?.isVisible = true
         let agent = controller.latest
         let label = "Lid Agent — \(agent.map { $0.title + " active" } ?? "idle"), Efficiency Mode \(controller.config.efficiency ? "on" : "off")"
-        if button.image !== image { button.image = image }
+        let icon = image(agent ?? .generic)
+        if button.image !== icon { button.image = icon }
         button.setAccessibilityLabel(label)
         if wasHidden && !reduceMotion {
             let pop = CABasicAnimation(keyPath: "transform")

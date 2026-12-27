@@ -103,7 +103,10 @@ final class ControlSocket {
         _ = fcntl(fd, F_SETFL, 0)  // accepted sockets inherit O_NONBLOCK
         setNoSigpipe(fd)
         setTimeout(fd, 0.5)
-        guard let m = try? JSONSerialization.jsonObject(with: readAll(fd, limit: 65536)) as? Message, let r = handler(m) else { return }
+        // macOS now and then loses the end of input, so stop at a whole message instead of waiting for it
+        var m: Message?
+        _ = readAll(fd, limit: 65536) { m = try? JSONSerialization.jsonObject(with: $0) as? Message; return m != nil }
+        guard let m, let r = handler(m) else { return }
         _ = Array(r.utf8).withUnsafeBytes { write(fd, $0.baseAddress, $0.count) }
     }
 }

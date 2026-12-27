@@ -149,10 +149,10 @@ final class PowerManager {
         return []
     }
 
-    // saved first so a crash can still undo it
-    func willElevate(_ writes: [PowerWrite]) {
+    // saved first so a crash can still undo it, and never changed without the originals on disk
+    func willElevate(_ writes: [PowerWrite]) -> Bool {
         snapshot?.modified.formUnion(writes.map(\.key))
-        _ = snapshot?.save()
+        return snapshot?.save() ?? false
     }
 
     func didElevate(_ writes: [PowerWrite], ok: Bool) {
