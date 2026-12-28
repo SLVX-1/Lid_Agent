@@ -3,8 +3,12 @@
 A tiny macOS menu bar app that keeps your Mac awake while an AI agent is working, even with the lid closed on battery. When the agent finishes, it puts your sleep settings back and quits.
 
 - **Automatic:** starts when an agent starts working, and quits about 30 seconds after it finishes.
+- **Easy to check:** a green light on the menu bar icon means your Mac is being kept awake. Orange means Lid Agent needs your password, so open the menu.
+- **Tells you when it's stuck:** a chime plays as soon as an agent asks for permission. Some agents also chime for questions and plans.
+- **Stays unlocked:** the screen stays on and doesn't lock by itself while an agent works. If you lock the Mac yourself, it stays locked and the agent keeps going.
 - **Low power:** on battery it uses Low Power Mode and moves the agent to the efficiency cores. You can turn this off in the menu.
 - **Nothing left running:** no background service, login item, analytics or updater.
+- **Back to normal afterwards:** sleep, screen locking, power mode and the agent's speed all return to how they were.
 - **Safe exits:** stops at 20% battery or when the Mac gets critically hot. After a crash, the next launch restores your settings.
 
 It finds the agents on your Mac by itself, including ones you install later. They are listed in [credit.md](credit.md).
@@ -46,6 +50,9 @@ For any other tool, use `lidagent start --id NAME` and `lidagent done --id NAME`
 - Don't put a working Mac in a bag with the lid closed. It can get hot.
 - After a power cut or kernel panic while it is working, sleep stays off until you open Lid Agent, run `lidagent restore`, or run `sudo pmset -a disablesleep 0`.
 - With Efficiency Mode off, Low Power Mode is turned off while an agent works on battery, then restored.
+- While an agent works, anyone at your Mac can use it, so lock it yourself with Control-Command-Q before you walk away.
+- With the lid closed the screen is off, so macOS locks as set in **System Settings > Lock Screen**. The agent keeps going.
+- Antigravity doesn't tell other apps when it needs permission, so it can't chime.
 - Hooks you delete by hand stay deleted. Run `lidagent setup` to add them again.
 - If you press Esc in Gemini CLI while a tool is running, it doesn't tell Lid Agent. The Mac then stays awake until the next answer ends or you quit Gemini CLI.
 - Chats that run on a company's servers don't need your Mac awake, so they don't start Lid Agent.

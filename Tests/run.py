@@ -105,7 +105,8 @@ def t_lifecycle():
     ok("only -a disablesleep and -b keys written", all(re.match(r"-a disablesleep|-b (lowpowermode|powernap) ", l) for l in m.read("log").splitlines()), m.read("log"))
     ok("snapshot 0600 in 0700", oct(os.stat(m.h + "/s/snapshot.kv").st_mode)[-3:] == "600" and oct(os.stat(m.h + "/s").st_mode)[-3:] == "700")
     a = sh("pmset", "-g", "assertions").stdout
-    ok("idle-sleep assertion only", re.search(rf"pid {m.pid()}\(.*PreventUserIdleSystemSleep", a) and not re.search(rf"pid {m.pid()}\(.*Display", a))
+    ok("no idle sleep", re.search(rf"pid {m.pid()}\(.*PreventUserIdleSystemSleep", a), a)
+    ok("green light while working", m.ui()["light"] == "green", m.ui()); m.ask("shot"); os.environ.get("KEEP") and shutil.copy(m.h + "/bar.png", os.environ["KEEP"])
     u = m.ui(); ok("template icon, 36x18, alpha 1", u["image"] == "menu-main" and u["template"] == "true" and "36.0, 18.0" in u["size"] and u["alpha"] == "1.0", u)
     t = time.time(); r = m.hook("done", "Stop", background_tasks=[]); ok(f"warm hook fast ({time.time()-t:.2f}s)", r.returncode == 0 and time.time() - t < 0.5)
     ok("icon fades out", wait(lambda: m.ui()["hidden"] == "true", 2), m.ui())
@@ -184,7 +185,9 @@ def t_toggles():
     m.cli("start", "--id", "b"); wait(lambda: m.pm()["lowpowermode"] == 0); ok("relaunch honours OFF", abs(float(m.ui()["alpha"]) - .6) < .01); m.ask("toggle")
     ok("back ON", wait(lambda: m.pm() == GUARD) and m.ui()["alpha"] == "1.0"); m.cli("restore"); ok("persists ON", "efficiency_mode=1" in m.read("s/config.kv"))
     m = Mac("grace_seconds=3"); m.cli("start", "--id", "a"); m.cli("chime", "--from-hook", stdin='{"notification_type":"idle_prompt"}'); ok("other notifications are silent", m.ui()["sound"] == "false")
-    m.cli("chime", "--from-hook", stdin='{"notification_type":"permission_prompt"}'); ok("permission prompt chimes", m.ui()["sound"] == "true"); m.cli("restore")
+    m.cli("chime", "--from-hook", stdin='{"notification_type":"permission_prompt"}'); ok("permission prompt chimes", m.ui()["sound"] == "true")
+    quiet = lambda: wait(lambda: m.ui()["sound"] == "false"); quiet(); m.cli("chime", "--from-hook", stdin='{"notification_type":"permission_prompt"}'); ok("the late reminder of it is silent", m.ui()["sound"] == "false")
+    m.cli("chime", "--from-hook", stdin='{"hook_event_name":"PermissionRequest","tool_name":"Bash"}'); ok("the next request chimes at once", m.ui()["sound"] == "true" and "last chime: " in m.ask("status")); m.cli("restore")
 
 def t_recovery():
     m = Mac("grace_seconds=1"); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); c = m.read("s/config.kv"); m.kill(signal.SIGKILL); time.sleep(.2)
@@ -195,6 +198,23 @@ def t_recovery():
     m = Mac("grace_seconds=1", orig=dict(ORIG, lowpowermode=0)); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); m.cli("restore"); ok("Low Power Mode off stays off", m.pm() == m.orig, m.pm())
     m = Mac("grace_seconds=1", orig=dict(SleepDisabled=0, powermode=2, powernap=1)); m.cli("start", "--id", "a"); wait(lambda: m.pm().get("powermode") == 1); m.cli("restore"); ok("High Power 2 comes back", m.pm() == m.orig, m.pm())
 
+def t_normal():
+    # However the work ends, nothing of ours may stay behind.
+    held = lambda p: f"pid {p}(" in sh("pmset", "-g", "assertions").stdout
+    for how in ("done", "agent killed", "restore", "low battery", "app stopped"):
+        m = Mac("grace_seconds=1"); a = sleeper(); time.sleep(.1); n0 = nice(a.pid); m.cli("start", "--id", "a", "--pid", str(a.pid)); up = wait(lambda: m.pm() == GUARD and held(m.pid()) and nice(a.pid) != n0); app = m.pid()
+        if how == "done": m.cli("done", "--id", "a")
+        elif how == "agent killed": a.kill(); a.wait()
+        elif how == "restore": m.cli("restore")
+        elif how == "low battery": m.battery(pct=15); m.ask("poke")
+        else: m.kill(signal.SIGTERM)
+        ok(f"back to normal after: {how}", up and wait(lambda: not m.pid(), 8) and m.pm() == m.orig and m.read("s/snapshot.kv") is None and not held(app) and (how == "agent killed" or nice(a.pid) == n0), (up, m.pid(), m.pm(), nice(a.pid), n0))
+    m = Mac("grace_seconds=1"); go = T + "/go"; c = subprocess.Popen([T + "/" + HOST, f"echo '{{\"session_id\":\"Z\"}}' | '{BIN}' start --from-hook UserPromptSubmit --agent {HOST} --auto-pid; while [ ! -e {go} ]; do sleep .05; done; echo '{{\"session_id\":\"Z\"}}' | '{BIN}' done --from-hook Stop; sleep 30"], env=m.env, start_new_session=True); procs.append(c); n0 = nice(os.getpid())
+    slow = wait(lambda: m.pm() == GUARD and nice(c.pid) != n0); m.kill(signal.SIGKILL); time.sleep(.2); open(go, "w").close(); ok("back to normal when the app was killed first", slow and wait(lambda: m.pm() == m.orig) and wait(lambda: nice(c.pid) == n0), (slow, m.pm(), nice(c.pid), n0)); os.killpg(c.pid, signal.SIGKILL); c.wait()
+    m = Mac("grace_seconds=1"); m.write("deny", "disablesleep"); m.cli("start", "--id", "a"); time.sleep(.5); m.ask("toggle"); up = wait(lambda: m.pm()["SleepDisabled"] == 1); m.cli("done", "--id", "a"); ok("asks for the password again to turn sleep back on", up and wait(lambda: not m.pid(), 8) and m.pm() == m.orig, (up, m.pm()))
+    m = Mac("grace_seconds=1"); m.write("deny", "disablesleep"); m.cli("start", "--id", "a"); time.sleep(.5); m.ask("toggle"); up = wait(lambda: m.pm()["SleepDisabled"] == 1); m.write("deny", "disablesleep admin"); m.cli("done", "--id", "a")
+    ok("password refused: stays open with an orange light", up and wait(lambda: m.ui()["light"] == "orange" and m.ui()["hidden"] == "false", 8) and "Admin" in m.ask("energy"), m.ask("energy")); m.write("deny", ""); m.ask("stop"); ok("and quitting tries again", wait(lambda: not m.pid(), 8) and m.pm() == m.orig, m.pm())
+
 def t_early():
     # The session arrives before AppKit finishes launching; its snapshot must not be mistaken for a crash leftover.
     m = Mac("grace_seconds=1"); m.env["LIDAGENT_TEST_SLOWLAUNCH"] = "1"; m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); time.sleep(1.5)
@@ -203,7 +223,7 @@ def t_early():
 
 def t_refused():
     m = Mac("grace_seconds=1"); m.write("deny", "disablesleep"); m.cli("start", "--id", "a"); time.sleep(.5)
-    ok("refused disablesleep deletes the snapshot", wait(lambda: m.read("s/snapshot.kv") is None) and m.pm() == m.orig, m.read("s/snapshot.kv")); ok("Admin needed shown", "Admin needed" in m.ask("energy"))
+    ok("refused disablesleep deletes the snapshot", wait(lambda: m.read("s/snapshot.kv") is None) and m.pm() == m.orig, m.read("s/snapshot.kv")); ok("Admin needed shown", "Admin needed" in m.ask("energy") and m.ui()["light"] == "orange", m.ui())
     m.cli("done", "--id", "a"); time.sleep(.6); ok("warning is never hidden", m.ui()["hidden"] == "false"); wait(lambda: not m.pid())
     m.cli("start", "--id", "a"); time.sleep(.4); m.ask("toggle"); ok("click asks for admin and applies", wait(lambda: m.pm()["SleepDisabled"] == 1), m.pm()); m.write("deny", ""); m.cli("restore"); ok("restored", m.pm() == m.orig, m.pm())
     m.write("deny", "disablesleep admin"); m.cli("start", "--id", "a"); time.sleep(.4); m.ask("toggle"); ok("Admin cancelled shown", wait(lambda: "Admin cancelled" in m.ask("energy"))); ok("nothing left behind", m.pm()["SleepDisabled"] == 0 and m.read("s/snapshot.kv") is None)
@@ -336,6 +356,25 @@ def t_adopt():
     ok("symlink, mode and odd values survive", os.path.islink(m.h + "/" + GEMINI) and oct(os.stat(m.h + "/dot/g.json").st_mode)[-3:] == "640" and (j["n"], j["f"], j["u"], j["z"]) == (9007199254740993, .1, "é😀/", None) and "hooks" in j, j)
     m.cli("uninstall"); ok("still a symlink after uninstall", os.path.islink(m.h + "/" + GEMINI) and "hooks" not in json.loads(m.read(GEMINI)))
     m = installed(Mac("grace_seconds=1", scale="0.03")); os.makedirs(m.h + "/.codex"); m.write(CODEX, "{}"); os.chmod(m.h + "/.codex", 0o500); m.cli("start", "--id", "a"); time.sleep(.7); ok("read-only folder: no crash, file intact", m.read(CODEX) == "{}" and m.pid()); os.chmod(m.h + "/.codex", 0o700); m.cli("restore")
+
+def t_lock():
+    m = Mac("grace_seconds=1"); m.write("locked", "locked=0\n"); m.cli("start", "--id", "a"); p = m.pid()
+    def lit(): return bool(re.search(rf"pid {p}\(.*PreventUserIdleDisplaySleep", sh("pmset", "-g", "assertions").stdout))
+    def awake(): return bool(re.search(rf"pid {p}\(.*PreventUserIdleSystemSleep", sh("pmset", "-g", "assertions").stdout))
+    ok("no automatic lock while working", wait(lit)); m.write("locked", "locked=1\n"); m.ask("lock-changed"); ok("locked by the user: display may sleep, the Mac may not", wait(lambda: not lit()) and awake() and m.pm() == GUARD)
+    m.write("locked", "locked=0\n"); m.ask("lock-changed"); ok("held again after unlocking", wait(lit)); m.cli("restore"); ok("lets go of both at the end", wait(lambda: not lit() and not awake()))
+    m.write("locked", "locked=1\n"); m.cli("start", "--id", "b"); p = m.pid(); ok("started while locked: display may sleep", wait(awake) and not lit()); m.cli("restore")
+
+def t_requests():
+    m = installed(Mac("grace_seconds=2\nhosts=" + HOST)); f = f".{HOST}/settings.json"
+    old = dict(type="command", command='test ! -x "/Applications/Lid Agent.app/Contents/MacOS/lidagent" || "/Applications/Lid Agent.app/Contents/MacOS/lidagent" chime --from-hook'); mine = dict(matcher="Bash", hooks=[dict(type="command", command="true")])
+    m.write(f, json.dumps(dict(hooks=dict(PreToolUse=[mine], Notification=[dict(matcher="permission_prompt", hooks=[old])])))); m.cli("start", "--id", "a")
+    ok("an update brings the new hooks", wait(lambda: "PermissionRequest" in m.read(f), 8), m.read(f)); h = json.loads(m.read(f))["hooks"]
+    ok("old hook replaced, the user's own kept", len(h["Notification"]) == 1 and mine in h["PreToolUse"] and len(h["PreToolUse"]) == 2, h); ok("chimes never hold the agent up", all(g["hooks"][0].get("async") for g in h["PermissionRequest"] + h["Notification"] + h["PreToolUse"][1:]))
+    ok("questions and plans only", h["PreToolUse"][1]["matcher"] == "AskUserQuestion|ExitPlanMode", h["PreToolUse"])
+    for event, p in (("PermissionRequest", dict(tool_name="Bash")), ("PreToolUse", dict(tool_name="AskUserQuestion"))):
+        wait(lambda: m.ui()["sound"] == "false"); out = fire(m, f, event, dict(p, session_id="S", hook_event_name=event)); ok(f"{event} chimes and says nothing", m.ui()["sound"] == "true" and out == "", out)
+    m.cli("restore")
 
 def t_bigprompt():
     m = Mac("grace_seconds=1"); m.env["P"] = "x"; c = subprocess.Popen([T + "/" + HOST, f"cat '{m.h}/in' | '{BIN}' start --from-hook UserPromptSubmit --agent {HOST} --auto-pid; sleep 30"], env=m.env, start_new_session=True) if not m.write("in", json.dumps(dict(session_id="B", prompt="é" * 3000000))) else None; procs.append(c)

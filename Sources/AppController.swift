@@ -48,6 +48,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private var customGrace: Int?
     private var graceTimer, criticalTimer, cooldownTimer: CFRunLoopTimer?
     private var leftover: [PowerWrite] = []
+    private var lastChime: Date?
     private var lastPower: (onAC: Bool, low: Bool)?
 
     init(background: Bool, owner: Bool) {
@@ -81,6 +82,9 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         _ = ProcessInfo.processInfo.thermalState  // no notification until it has been read once
         NotificationCenter.default.addObserver(self, selector: #selector(thermalNote), name: ProcessInfo.thermalStateDidChangeNotification, object: nil)
+        for n in ["com.apple.screenIsLocked", "com.apple.screenIsUnlocked"] {
+            DistributedNotificationCenter.default().addObserver(self, selector: #selector(lockChanged), name: .init(n), object: nil, suspensionBehavior: .deliverImmediately)
+        }
         NSWorkspace.shared.notificationCenter.addObserver(self, selector: #selector(powerOff), name: NSWorkspace.willPowerOffNotification, object: nil)
         if !background && !SetupWindow.isDone(config) { showSetup(); return }
         _ = after(3, tolerance: 2) { self.syncHooks() }
@@ -138,7 +142,10 @@ final class AppController: NSObject, NSApplicationDelegate {
             if sessions[key] != nil { expire(key, minutes: m["minutes"] as? Int ?? 30) }
             return "ok"
         case "chime":
-            if config.chime { ui.chime() }
+            // most reminders repeat a request that already chimed
+            guard config.chime, m["reminder"] as? Bool != true || -(lastChime?.timeIntervalSinceNow ?? -60) > 10 else { return "ok" }
+            lastChime = Date()
+            ui.chime()
             return "ok"
         case "status": return statusReport()
         case "setup": soon { self.showSetup() }; return "ok"
@@ -151,13 +158,14 @@ final class AppController: NSObject, NSApplicationDelegate {
         case "toggle": soon { self.toggleEfficiency() }; return "ok"
         case "stop": soon { self.stopAndQuit() }; return "ok"
         case "ui": return ui.debug()
-        case "shot": setup?.shot(); return "ok"
+        case "shot": setup?.shot(); ui.debugShot(); return "ok"
         case "move": soon { self.setup?.moveIn() }; return "ok"
         case "message": return setup?.message ?? "-"
         case "set-up": soon { self.setup?.setUp() }; return "ok"
         case "menu": soon { self.ui.debugMenu(seconds: 1.2) }; return "ok"
         case "menu-long": soon { self.ui.debugMenu(seconds: 25) }; return "ok"
         case let c? where c.hasPrefix("ev:"): ui.debugEvent(String(c.dropFirst(3))); return "ok"
+        case "lock-changed": lockChanged(); return "ok"
         case "energy": return energyLine() + " | " + statusLine()
         #endif
         default: return "unknown"
@@ -222,7 +230,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         phase = .grace
         graceTimer = after(Double(customGrace ?? config.grace), tolerance: 1.5) { [weak self] in
             guard let self else { return }
-            if setup == nil { return shutDown(interactive: false) }
+            if setup == nil { return shutDown() }
             standDown(); opened = true  // never close the setup window under the user
         }
     }
@@ -235,7 +243,7 @@ final class AppController: NSObject, NSApplicationDelegate {
     private func standDown() {
         if dialog > 0 { kill(dialog, SIGKILL) }  // approved now, it would turn sleep off for nobody
         clamps.enabled = false
-        power.releaseAssertion()
+        power.releaseAssertions()
         if !PowerManager.restore().isEmpty { note = .needed }
         power.forget()
         phase = .idle
@@ -243,9 +251,9 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     func reconcile(interactive: Bool = false) {
         guard phase == .active || phase == .grace else { return }
-        power.holdAssertion()
+        power.holdAssertions()
         guard let b = Battery.read() else { updateClamps(onBattery: false); return }  // desktops only need the assertion
-        if b.atCutoff(config.cutoff) { shutDown(interactive: false); return }
+        if b.atCutoff(config.cutoff) { shutDown(); return }
         guard !elevating else { return }
         lastPower = (b.onAC, false)
         power.begin(b)
@@ -292,6 +300,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         reconcile()
     }
 
+    @objc private func lockChanged() {
+        _ = after(1, tolerance: 0.5) { self.reconcile() }  // the session's own flag can trail the notification
+    }
+
     @objc nonisolated private func thermalNote() {
         CFRunLoopPerformBlock(CFRunLoopGetMain(), CFRunLoopMode.commonModes.rawValue) { MainActor.assumeIsolated { app.thermalChanged() } }
         CFRunLoopWakeUp(CFRunLoopGetMain())
@@ -301,7 +313,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard phase == .active || phase == .grace else { return }
         let t = thermalState()
         if t == .critical {
-            if criticalTimer == nil { criticalTimer = after(30, tolerance: 1) { [weak self] in self?.shutDown(interactive: false) } }
+            if criticalTimer == nil { criticalTimer = after(30, tolerance: 1) { [weak self] in self?.shutDown() } }
         } else if let c = criticalTimer { CFRunLoopTimerInvalidate(c); criticalTimer = nil }
         if t == .serious || t == .critical {
             if let c = cooldownTimer { CFRunLoopTimerInvalidate(c); cooldownTimer = nil }
@@ -329,7 +341,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     @objc func stopAndQuit() {
         guard phase != .shuttingDown else { return }
-        soon { self.ui.exit { self.shutDown(interactive: true) } }
+        soon { self.ui.exit { self.shutDown() } }
     }
 
     // MARK: Shutdown
@@ -342,14 +354,16 @@ final class AppController: NSObject, NSApplicationDelegate {
         socket.shut()  // first, or a new session could land here
         for k in Array(sessions.keys) { drop(k) }
         clamps.enabled = false
-        power.releaseAssertion()
+        power.releaseAssertions()
     }
 
-    private func shutDown(interactive: Bool) {
+    private func shutDown(interactive: Bool = true) {
         guard phase != .shuttingDown else { return }
         tearDown()
         let failed = PowerManager.restore()
         if failed.isEmpty || !interactive { exit(0) }  // the snapshot stays for next time
+        note = .needed
+        ui.refresh()
         elevate(failed, restoring: true) { [self] ok in
             if ok { exit(0) }
             // quitting now would leave sleep off with nothing on screen to say so
@@ -394,6 +408,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             out.append("session: \(k)  agent=\(s.agent.title)  pid=\(s.pid.map(String.init) ?? "-")  \(Int(Date().timeIntervalSince(s.started) / 60))m")
         }
         for (p, n) in clamps.refs.sorted(by: { $0.key < $1.key }) { out.append("pid \(p): refcount=\(n) clamped=\(clamps.clamped.contains(p))") }
+        if let lastChime { out.append("last chime: \(Int(-lastChime.timeIntervalSinceNow))s ago") }
         out.append(energyLine())
         return out.joined(separator: "\n")
     }

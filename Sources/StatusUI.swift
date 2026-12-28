@@ -12,12 +12,19 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
     private lazy var header = HeaderRow()
     private lazy var efficiency = SwitchRow("Efficiency Mode", symbol: "leaf", target: controller, action: #selector(AppController.toggleEfficiency))
     private lazy var chimeRow = SwitchRow("Permission Chime", symbol: "bell", target: controller, action: #selector(AppController.toggleChime))
+    private lazy var light = Light()
     private static let animationKey = "lidagent.popFade"
 
     private func makeItem() -> NSStatusItem {
         let i = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
         i.isVisible = true  // AppKit remembers hidden items
-        i.button?.wantsLayer = true
+        if let b = i.button {
+            b.wantsLayer = true
+            b.addSubview(light)
+            // the free corner above the badge
+            NSLayoutConstraint.activate([light.centerXAnchor.constraint(equalTo: b.centerXAnchor, constant: 15), light.centerYAnchor.constraint(equalTo: b.centerYAnchor, constant: -4.5),
+                                         light.widthAnchor.constraint(equalToConstant: 6), light.heightAnchor.constraint(equalToConstant: 6)])
+        }
         let menu = NSMenu()
         menu.autoenablesItems = false
         menu.delegate = self
@@ -69,7 +76,8 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         hidden = false
         item?.isVisible = true
         let agent = controller.latest
-        let label = "Lid Agent — \(agent.map { $0.title + " active" } ?? "idle"), Efficiency Mode \(controller.config.efficiency ? "on" : "off")"
+        light.color = controller.note != nil ? .systemOrange : agent != nil ? .systemGreen : nil
+        let label = "Lid Agent — \(controller.note?.rawValue ?? agent.map { $0.title + " active" } ?? "idle"), Efficiency Mode \(controller.config.efficiency ? "on" : "off")"
         let icon = image(agent ?? .generic)
         if button.image !== icon { button.image = icon }
         button.setAccessibilityLabel(label)
@@ -168,7 +176,7 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
     #if TESTING
     func debug() -> String {
         let b = item?.button
-        return "hidden=\(hidden) visible=\(item?.isVisible ?? false) image=\(b?.image?.name() ?? b?.image?.accessibilityDescription ?? "-") template=\(b?.image?.isTemplate ?? false) size=\(b?.image?.size ?? .zero) alpha=\(b?.alphaValue ?? -1) animating=\(b?.layer?.animation(forKey: Self.animationKey) != nil) opacity=\(b?.layer?.presentation()?.opacity ?? -1) scale=\(b?.layer?.presentation()?.transform.m11 ?? -1) frame=\(b?.layer?.presentation()?.frame ?? .zero) menuOpen=\(menuOpen) selected=\(item?.menu?.highlightedItem?.title.first.map(String.init) ?? "-") effSwitch=\(efficiency.isOn) chimeSwitch=\(chimeRow.isOn) sound=\(sound != nil) ax=\(b?.accessibilityLabel() ?? "-")"
+        return "hidden=\(hidden) visible=\(item?.isVisible ?? false) image=\(b?.image?.name() ?? b?.image?.accessibilityDescription ?? "-") template=\(b?.image?.isTemplate ?? false) size=\(b?.image?.size ?? .zero) alpha=\(b?.alphaValue ?? -1) animating=\(b?.layer?.animation(forKey: Self.animationKey) != nil) opacity=\(b?.layer?.presentation()?.opacity ?? -1) scale=\(b?.layer?.presentation()?.transform.m11 ?? -1) frame=\(b?.layer?.presentation()?.frame ?? .zero) menuOpen=\(menuOpen) selected=\(item?.menu?.highlightedItem?.title.first.map(String.init) ?? "-") effSwitch=\(efficiency.isOn) chimeSwitch=\(chimeRow.isOn) light=\(light.color == .systemGreen ? "green" : light.color == .systemOrange ? "orange" : "off") sound=\(sound != nil) ax=\(b?.accessibilityLabel() ?? "-")"
     }
     func debugEvent(_ what: String) {
         guard let w = efficiency.window else { return }
@@ -183,9 +191,30 @@ final class StatusUI: NSObject, NSMenuDelegate, NSSoundDelegate {
         let (c, code): (String, UInt16) = what == "down" ? ("\u{F701}", 125) : what == "return" ? ("\r", 36) : (" ", 49)
         NSApp.postEvent(NSEvent.keyEvent(with: .keyDown, location: .zero, modifierFlags: what == "down" ? [.function, .numericPad] : [], timestamp: t, windowNumber: w.windowNumber, context: nil, characters: c, charactersIgnoringModifiers: c, isARepeat: false, keyCode: code)!, atStart: false)
     }
+    func debugShot() {
+        guard let v = item?.button, let r = v.bitmapImageRepForCachingDisplay(in: v.bounds) else { return }
+        v.cacheDisplay(in: v.bounds, to: r)
+        try? r.representation(using: .png, properties: [:])?.write(to: URL(fileURLWithPath: Paths.home + "/bar.png"))
+    }
     func debugMenu(seconds: Double) {
         _ = after(seconds, tolerance: 0) { [weak self] in self?.item?.menu?.cancelTracking() }
         item?.button?.performClick(nil)
     }
     #endif
+}
+
+/// Green while the Mac is kept awake, orange when Lid Agent needs the user.
+private final class Light: NSView {
+    var color: NSColor? { didSet { isHidden = color == nil; layer?.backgroundColor = color?.cgColor } }
+
+    init() {
+        super.init(frame: .zero)
+        translatesAutoresizingMaskIntoConstraints = false
+        wantsLayer = true
+        layer?.cornerRadius = 3
+        isHidden = true
+    }
+    required init?(coder _: NSCoder) { nil }
+
+    override func hitTest(_: NSPoint) -> NSView? { nil }  // clicks belong to the button
 }

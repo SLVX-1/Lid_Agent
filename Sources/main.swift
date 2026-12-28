@@ -36,6 +36,7 @@ struct Options {
 }
 
 struct HookInput {
+    static let reminders = ["permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"]
     var session, agent, notification: String?
     var tasks: [[String: Any]]?
     var idle: Bool?
@@ -132,6 +133,7 @@ func done(_ o: Options) {
     } else if request(["cmd": "done", "key": key, "all": all || (hook.idle == true && hook.agent == nil)]) == nil, access(Paths.snapshot, F_OK) == 0,
               let free = lock(Paths.appLock, wait: 0) {
         _ = PowerManager.restore()  // the app died while guarding
+        if let pid = o.pid ?? findAgent() { setClamp(pid, false) }
         close(free)
     }
 }
@@ -226,7 +228,8 @@ case "start": if let o = Options(args[2...]) { start(o) }
 case "done": if let o = Options(args[2...]) { done(o) }
 case "chime":
     let kind = args.contains("--from-hook") ? HookInput.read().notification : nil
-    if kind == nil || kind == "permission_prompt" || kind == "ToolPermission" { _ = request(["cmd": "chime"]) }
+    let reminder = kind.map(HookInput.reminders.contains) ?? false
+    if kind == nil || kind == "ToolPermission" || reminder { _ = request(["cmd": "chime", "reminder": reminder]) }
 case "run":
     guard let o = Options(args[2...]) else { print(usage); exit(64) }
     exit(runCommand(o))

@@ -1,3 +1,4 @@
+import CoreGraphics
 import Darwin
 import Foundation
 import IOKit
@@ -52,6 +53,13 @@ struct Battery {
     func atCutoff(_ cutoff: Int) -> Bool { !onAC && (percent ?? 100) <= cutoff }
 }
 
+func screenLocked() -> Bool {
+    #if TESTING
+    if let l = readKV(Paths.home + "/locked")?["locked"] { return l == "1" }
+    #endif
+    return (CGSessionCopyCurrentDictionary() as? [String: Any])?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
 func thermalState() -> ProcessInfo.ThermalState {
     #if TESTING
     if let t = readKV(Paths.home + "/battery")?["thermal"].flatMap(Int.init) { return ProcessInfo.ThermalState(rawValue: t)! }
@@ -98,20 +106,26 @@ func readPmset() -> [PowerKey: Int]? {
 final class PowerManager {
     private(set) var snapshot: Snapshot?
     private var current: [PowerKey: Int] = [:]
-    private var assertion: IOPMAssertionID = 0
+    private var awake: IOPMAssertionID = 0, unlocked: IOPMAssertionID = 0
     var modeKey: PowerKey { snapshot?.original[.powermode] != nil ? .powermode : .lowpowermode }
 
     func original(_ k: PowerKey) -> Int? { snapshot?.original[k] }
 
-    // idle sleep only, the display may still turn off
-    func holdAssertion() {
-        guard assertion == 0 else { return }
-        IOPMAssertionCreateWithName(kIOPMAssertPreventUserIdleSystemSleep as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn),
-                                    "Lid Agent: AI agent working" as CFString, &assertion)
+    func holdAssertions() {
+        hold(kIOPMAssertPreventUserIdleSystemSleep, &awake)
+        // a lit display never starts the screen saver or locks by itself; once the user locks it, let it go dark
+        if screenLocked() { release(&unlocked) } else { hold(kIOPMAssertPreventUserIdleDisplaySleep, &unlocked) }
     }
 
-    func releaseAssertion() {
-        if assertion != 0 { IOPMAssertionRelease(assertion); assertion = 0 }
+    func releaseAssertions() { release(&awake); release(&unlocked) }
+
+    private func hold(_ type: String, _ id: inout IOPMAssertionID) {
+        guard id == 0 else { return }
+        IOPMAssertionCreateWithName(type as CFString, IOPMAssertionLevel(kIOPMAssertionLevelOn), "Lid Agent: AI agent working" as CFString, &id)
+    }
+
+    private func release(_ id: inout IOPMAssertionID) {
+        if id != 0 { IOPMAssertionRelease(id); id = 0 }
     }
 
     func begin(_ b: Battery) {
@@ -163,7 +177,7 @@ final class PowerManager {
 
     static func restore() -> [PowerWrite] {
         guard let s = Snapshot.load() else { return [] }
-        guard let now = readPmset() else { return s.modified.compactMap { k in s.original[k].map { (k, $0) } } }
+        let now = readPmset() ?? [:]  // unreadable: write them all back
         let failed = PowerKey.allCases.compactMap { k -> PowerWrite? in
             guard s.modified.contains(k), let o = s.original[k], now[k] != o else { return nil }
             return backend.set(k, o) ? nil : (k, o)
