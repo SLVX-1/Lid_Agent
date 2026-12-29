@@ -36,8 +36,8 @@ struct Options {
 }
 
 struct HookInput {
-    static let reminders = ["permission_prompt", "elicitation_dialog", "elicitation_url_dialog", "agent_needs_input"]
-    var session, agent, notification: String?
+    var session, agent: String?
+    var needsPermission = false
     var tasks: [[String: Any]]?
     var idle: Bool?
     var wantsReply = false  // Antigravity expects JSON back
@@ -47,7 +47,10 @@ struct HookInput {
         guard isatty(0) == 0, poll(&p, 1, 1000) > 0,
               let j = try? JSONSerialization.jsonObject(with: readAll(0, limit: 64 << 20)) as? [String: Any] else { return HookInput() }
         func s(_ k: String) -> String? { (j[k] as? String).flatMap { $0.isEmpty || $0.utf8.count > 200 ? nil : $0 } }
-        var h = HookInput(session: s("session_id"), agent: s("agent_id"), notification: s("notification_type"), tasks: j["background_tasks"] as? [[String: Any]])
+        var h = HookInput(session: s("session_id"), agent: s("agent_id"), tasks: j["background_tasks"] as? [[String: Any]])
+        // questions and plans arrive as permission requests too, and dontAsk refuses without asking
+        h.needsPermission = s("notification_type") == "ToolPermission" || s("hook_event_name") == "PermissionRequest"
+            && !["AskUserQuestion", "ExitPlanMode"].contains(s("tool_name")) && s("permission_mode") != "dontAsk"
         if let conversation = s("conversationId") {
             h.session = s("rootConversationId") ?? conversation
             h.agent = h.session == conversation ? nil : conversation
@@ -227,9 +230,7 @@ case "--background": runApp(background: true)
 case "start": if let o = Options(args[2...]) { start(o) }
 case "done": if let o = Options(args[2...]) { done(o) }
 case "chime":
-    let kind = args.contains("--from-hook") ? HookInput.read().notification : nil
-    let reminder = kind.map(HookInput.reminders.contains) ?? false
-    if kind == nil || kind == "ToolPermission" || reminder { _ = request(["cmd": "chime", "reminder": reminder]) }
+    if !args.contains("--from-hook") || HookInput.read().needsPermission { _ = request(["cmd": "chime"]) }
 case "run":
     guard let o = Options(args[2...]) else { print(usage); exit(64) }
     exit(runCommand(o))

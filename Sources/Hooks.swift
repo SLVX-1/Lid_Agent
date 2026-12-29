@@ -34,10 +34,8 @@ struct Host {
         hooks: ["UserPromptSubmit", "SubagentStart"].map { start($0, HostAgent.id) }
             + ["Stop", "StopFailure", "SubagentStop"].map { done($0) } + [done("SessionEnd", timeout: 5)]
             + (HostAgent.knowsInterrupt ? [done("Interrupt")] : [])
-            // the notification comes six seconds late, and never if the user was quicker
-            + [Hook(event: "PermissionRequest", command: "chime --from-hook", background: true),
-               Hook(event: "PreToolUse", command: "chime --from-hook", matcher: "AskUserQuestion|ExitPlanMode", background: true),
-               Hook(event: "Notification", command: "chime --from-hook", matcher: HookInput.reminders.joined(separator: "|"), background: true)])
+            // not the permission_prompt notification: it comes six seconds late, and for questions too
+            + [Hook(event: "PermissionRequest", command: "chime --from-hook", background: true)])
 
     // The ChatGPT app reads this file too. New hooks wait there until the user trusts them.
     private static let codex: Host = {

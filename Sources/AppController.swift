@@ -142,8 +142,7 @@ final class AppController: NSObject, NSApplicationDelegate {
             if sessions[key] != nil { expire(key, minutes: m["minutes"] as? Int ?? 30) }
             return "ok"
         case "chime":
-            // most reminders repeat a request that already chimed
-            guard config.chime, m["reminder"] as? Bool != true || -(lastChime?.timeIntervalSinceNow ?? -60) > 10 else { return "ok" }
+            guard config.chime else { return "ok" }
             lastChime = Date()
             ui.chime()
             return "ok"
@@ -239,9 +238,16 @@ final class AppController: NSObject, NSApplicationDelegate {
         if let t = graceTimer { CFRunLoopTimerInvalidate(t); graceTimer = nil }
     }
 
+    // approved now, it would turn sleep off for nobody
+    private func closeDialog() {
+        guard dialog > 0 else { return }
+        kill(dialog, SIGKILL)
+        usleep(300_000)  // approved a moment ago, its command outlives it; let that land before restoring
+    }
+
     // stay open, but stop guarding
     private func standDown() {
-        if dialog > 0 { kill(dialog, SIGKILL) }  // approved now, it would turn sleep off for nobody
+        closeDialog()
         clamps.enabled = false
         power.releaseAssertions()
         if !PowerManager.restore().isEmpty { note = .needed }
@@ -348,7 +354,7 @@ final class AppController: NSObject, NSApplicationDelegate {
 
     private func tearDown() {
         phase = .shuttingDown
-        if dialog > 0 { kill(dialog, SIGKILL) }
+        closeDialog()
         for t in [graceTimer, criticalTimer, cooldownTimer] { if let t { CFRunLoopTimerInvalidate(t) } }
         graceTimer = nil; criticalTimer = nil; cooldownTimer = nil
         socket.shut()  // first, or a new session could land here

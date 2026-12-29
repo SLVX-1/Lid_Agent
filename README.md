@@ -4,7 +4,7 @@ A tiny macOS menu bar app that keeps your Mac awake while an AI agent is working
 
 - **Automatic:** starts when an agent starts working, and quits about 30 seconds after it finishes.
 - **Easy to check:** a green light on the menu bar icon means your Mac is being kept awake. Orange means Lid Agent needs your password, so open the menu.
-- **Tells you when it's stuck:** a chime plays as soon as an agent asks for permission. Some agents also chime for questions and plans.
+- **Tells you when it's stuck:** a chime plays as soon as an agent needs your permission, and for nothing else.
 - **Stays unlocked:** the screen stays on and doesn't lock by itself while an agent works. If you lock the Mac yourself, it stays locked and the agent keeps going.
 - **Low power:** on battery it uses Low Power Mode and moves the agent to the efficiency cores. You can turn this off in the menu.
 - **Nothing left running:** no background service, login item, analytics or updater.

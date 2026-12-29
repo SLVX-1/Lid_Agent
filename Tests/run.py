@@ -31,7 +31,7 @@ def build():
     open(T + "/c.c", "w").write("#include <stdlib.h>\nint main(int c,char**v){return system(v[1])>>8;}")
     subprocess.run(["cc", T + "/c.c", "-o", T + "/" + HOST], check=True)
     open(T + "/pmset", "w").write(f"""#!/usr/bin/env python3
-import json, os, sys
+import json, os, sys, time
 H = os.environ["LIDAGENT_TEST_HOME"]; a = sys.argv[1:]; s = json.load(open(H + "/pm"))
 if a[0] == "-g" and os.path.exists(H + "/unreadable"): sys.exit(1)
 if a == ["-g"]: print("System-wide power settings:\\n SleepDisabled\\t\\t%d" % s["SleepDisabled"])
@@ -40,6 +40,7 @@ elif a == ["-g", "custom"]:
     print("AC Power:\\n lowpowermode 0\\n powernap 1")
 else:
     k = a[1]; deny = open(H + "/deny").read().split() if os.path.exists(H + "/deny") else []
+    if os.environ.get("ADMIN") and os.path.exists(H + "/landing"): open(H + "/landed", "w"); time.sleep(.15); s = json.load(open(H + "/pm"))
     open(H + "/log", "a").write(" ".join(a) + "\\n")
     if k in deny and not ("admin" not in deny and os.environ.get("ADMIN")): sys.exit(1)
     s["SleepDisabled" if k == "disablesleep" else k] = int(a[2])
@@ -184,10 +185,11 @@ def t_toggles():
     c = m.read("s/config.kv"); ok("toggles persist OFF", "efficiency_mode=0" in c and "permission_chime=0" in c, c)
     m.cli("start", "--id", "b"); wait(lambda: m.pm()["lowpowermode"] == 0); ok("relaunch honours OFF", abs(float(m.ui()["alpha"]) - .6) < .01); m.ask("toggle")
     ok("back ON", wait(lambda: m.pm() == GUARD) and m.ui()["alpha"] == "1.0"); m.cli("restore"); ok("persists ON", "efficiency_mode=1" in m.read("s/config.kv"))
-    m = Mac("grace_seconds=3"); m.cli("start", "--id", "a"); m.cli("chime", "--from-hook", stdin='{"notification_type":"idle_prompt"}'); ok("other notifications are silent", m.ui()["sound"] == "false")
-    m.cli("chime", "--from-hook", stdin='{"notification_type":"permission_prompt"}'); ok("permission prompt chimes", m.ui()["sound"] == "true")
-    quiet = lambda: wait(lambda: m.ui()["sound"] == "false"); quiet(); m.cli("chime", "--from-hook", stdin='{"notification_type":"permission_prompt"}'); ok("the late reminder of it is silent", m.ui()["sound"] == "false")
-    m.cli("chime", "--from-hook", stdin='{"hook_event_name":"PermissionRequest","tool_name":"Bash"}'); ok("the next request chimes at once", m.ui()["sound"] == "true" and "last chime: " in m.ask("status")); m.cli("restore")
+    m = Mac("grace_seconds=3"); m.cli("start", "--id", "a"); ask = dict(hook_event_name="PermissionRequest", tool_name="Bash", permission_mode="default")
+    for what, p in (("idle", dict(hook_event_name="Notification", notification_type="idle_prompt")), ("late reminder", dict(hook_event_name="Notification", notification_type="permission_prompt")), ("question", dict(ask, tool_name="AskUserQuestion")), ("plan", dict(ask, tool_name="ExitPlanMode")),
+                    ("question about to be asked", dict(ask, hook_event_name="PreToolUse", tool_name="AskUserQuestion")), ("form", dict(hook_event_name="Elicitation")), ("refused without asking", dict(ask, permission_mode="dontAsk")), ("tool call", dict(ask, hook_event_name="PreToolUse")), ("finished", dict(hook_event_name="Stop")), ("empty", {})):
+        m.cli("chime", "--from-hook", stdin=json.dumps(p)); ok(f"no chime: {what}", m.ui()["sound"] == "false" and "last chime" not in m.ask("status"))
+    m.cli("chime", "--from-hook", stdin=json.dumps(ask)); ok("permission request chimes at once", m.ui()["sound"] == "true" and "last chime: " in m.ask("status")); m.cli("restore")
 
 def t_recovery():
     m = Mac("grace_seconds=1"); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); c = m.read("s/config.kv"); m.kill(signal.SIGKILL); time.sleep(.2)
@@ -235,7 +237,9 @@ def t_dialog():
         m = Mac(cfg); m.write("deny", "disablesleep"); m.write("dialog", ""); m.cli("start", "--id", "a"); time.sleep(.5); m.ask("toggle"); time.sleep(.8); return m
     m = asking("grace_seconds=9"); m.battery(pct=15); m.ask("poke"); ok("low battery quits even with the dialog open", wait(lambda: not m.pid(), 3) and m.pm() == m.orig, m.ask("energy")); m.cli("restore"); os.unlink(m.h + "/dialog")
     m = asking("grace_seconds=9"); m.cli("done", "--id", "a"); m.ask("reopen"); time.sleep(.5); os.path.exists(m.h + "/dialog") and os.unlink(m.h + "/dialog"); time.sleep(.8)
-    ok("a dialog left over from a finished agent changes nothing", m.pm() == m.orig, (m.pm(), m.read("s/snapshot.kv"))); m.cli("restore")
+    ok("a dialog left over from a finished agent changes nothing", wait(lambda: m.pm() == m.orig), (m.pm(), m.read("s/snapshot.kv"))); m.cli("restore")
+    m = asking("grace_seconds=9"); m.write("landing", ""); os.unlink(m.h + "/dialog"); landing = wait(lambda: os.path.exists(m.h + "/landed")); m.cli("restore"); time.sleep(1)
+    ok("approved as the agent finishes: sleep still comes back", landing and m.pm() == m.orig and m.read("s/snapshot.kv") is None, (landing, m.pm()))
     m = Mac("grace_seconds=1"); m.write("deny", "disablesleep"); m.write("unreadable", ""); m.cli("start", "--id", "a"); time.sleep(.5); m.ask("toggle"); time.sleep(1); os.unlink(m.h + "/unreadable")
     ok("no change when the originals could not be read", m.pm() == m.orig, m.pm()); m.cli("restore")
 
@@ -333,7 +337,7 @@ def t_vendors():
     out = fire(m, CODEX, "UserPromptSubmit", dict(base, hook_event_name="UserPromptSubmit", turn_id="t", prompt="hi")); ok("Codex prompt starts it, silently", "s:c1 " in m.ask("status") and "agent=ChatGPT" in m.ask("status") and out == "", (out, m.ask("status")))
     fire(m, CODEX, "SubagentStart", dict(base, agent_id="w", agent_type="x")); fire(m, CODEX, "Stop", dict(base, stop_hook_active=False, last_assistant_message="ok")); s = m.ask("status"); ok("Codex subagent outlives the turn", "s:c1:w" in s and "s:c1 " not in s, s)
     fire(m, CODEX, "SubagentStop", dict(base, agent_id="w")); ok("Codex ends", "session:" not in m.ask("status")); fire(m, CODEX, "UserPromptSubmit", base); fire(m, CODEX, "SubagentStart", dict(base, agent_id="w")); fire(m, CODEX, "Interrupt", base); ok("Codex interrupt ends everything", "session:" not in m.ask("status"), m.ask("status"))
-    fire(m, CODEX, "PermissionRequest", dict(base, tool_name="Bash")); ok("Codex approval chimes", m.ui()["sound"] == "true")
+    fire(m, CODEX, "PermissionRequest", dict(base, tool_name="Bash", hook_event_name="PermissionRequest")); ok("Codex approval chimes", m.ui()["sound"] == "true")
     g = dict(session_id="g1", transcript_path="/x", cwd="/", timestamp="now"); out = fire(m, GEMINI, "BeforeAgent", dict(g, prompt="p" * 300000)); s = m.ask("status"); ok("Gemini CLI prompt starts it, silently", "s:g1 " in s and "agent=Gemini" in s and out == "", (out, s))
     out = fire(m, GEMINI, "AfterAgent", dict(g, prompt="p", prompt_response="r" * 2000000, stop_hook_active=False)); ok("Gemini CLI long answer ends it", "session:" not in m.ask("status") and out == "", out)
     fire(m, GEMINI, "Notification", dict(g, notification_type="ToolPermission", message="m")); t = json.loads(m.read(GEMINI)); ok("Gemini CLI timeouts are milliseconds", t["hooks"]["BeforeAgent"][0]["hooks"][0]["timeout"] == 10000 and t["ui"] == mine["ui"])
@@ -368,13 +372,10 @@ def t_lock():
 def t_requests():
     m = installed(Mac("grace_seconds=2\nhosts=" + HOST)); f = f".{HOST}/settings.json"
     old = dict(type="command", command='test ! -x "/Applications/Lid Agent.app/Contents/MacOS/lidagent" || "/Applications/Lid Agent.app/Contents/MacOS/lidagent" chime --from-hook'); mine = dict(matcher="Bash", hooks=[dict(type="command", command="true")])
-    m.write(f, json.dumps(dict(hooks=dict(PreToolUse=[mine], Notification=[dict(matcher="permission_prompt", hooks=[old])])))); m.cli("start", "--id", "a")
-    ok("an update brings the new hooks", wait(lambda: "PermissionRequest" in m.read(f), 8), m.read(f)); h = json.loads(m.read(f))["hooks"]
-    ok("old hook replaced, the user's own kept", len(h["Notification"]) == 1 and mine in h["PreToolUse"] and len(h["PreToolUse"]) == 2, h); ok("chimes never hold the agent up", all(g["hooks"][0].get("async") for g in h["PermissionRequest"] + h["Notification"] + h["PreToolUse"][1:]))
-    ok("questions and plans only", h["PreToolUse"][1]["matcher"] == "AskUserQuestion|ExitPlanMode", h["PreToolUse"])
-    for event, p in (("PermissionRequest", dict(tool_name="Bash")), ("PreToolUse", dict(tool_name="AskUserQuestion"))):
-        wait(lambda: m.ui()["sound"] == "false"); out = fire(m, f, event, dict(p, session_id="S", hook_event_name=event)); ok(f"{event} chimes and says nothing", m.ui()["sound"] == "true" and out == "", out)
-    m.cli("restore")
+    m.write(f, json.dumps(dict(hooks=dict(PreToolUse=[mine, dict(matcher="AskUserQuestion|ExitPlanMode", hooks=[old])], Notification=[dict(matcher="permission_prompt|elicitation_dialog", hooks=[old])], PermissionRequest=[dict(hooks=[old])])))); m.cli("start", "--id", "a")
+    ok("an update removes the older chime hooks", wait(lambda: "AskUserQuestion" not in m.read(f), 8), m.read(f)); h = json.loads(m.read(f))["hooks"]
+    ok("only permission requests are hooked, the user's own hook kept", [e for e in h if "chime" in json.dumps(h[e])] == ["PermissionRequest"] and h["PreToolUse"] == [mine] and len(h["PermissionRequest"]) == 1, h); ok("the chime never holds the agent up", h["PermissionRequest"][0]["hooks"][0].get("async"))
+    out = fire(m, f, "PermissionRequest", dict(tool_name="Bash", session_id="S", hook_event_name="PermissionRequest")); ok("PermissionRequest chimes and says nothing", m.ui()["sound"] == "true" and out == "", out); m.cli("restore")
 
 def t_bigprompt():
     m = Mac("grace_seconds=1"); m.env["P"] = "x"; c = subprocess.Popen([T + "/" + HOST, f"cat '{m.h}/in' | '{BIN}' start --from-hook UserPromptSubmit --agent {HOST} --auto-pid; sleep 30"], env=m.env, start_new_session=True) if not m.write("in", json.dumps(dict(session_id="B", prompt="é" * 3000000))) else None; procs.append(c)
