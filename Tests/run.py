@@ -34,7 +34,7 @@ def build():
 import json, os, sys, time
 H = os.environ["LIDAGENT_TEST_HOME"]; a = sys.argv[1:]; s = json.load(open(H + "/pm"))
 if a[0] == "-g" and os.path.exists(H + "/unreadable"): sys.exit(1)
-if a == ["-g"]: print("System-wide power settings:\\n SleepDisabled\\t\\t%d" % s["SleepDisabled"])
+if a == ["-g"]: print("System-wide power settings:\\n %s\\t\\t%d" % ("Renamed" if os.path.exists(H + "/renamed") else "SleepDisabled", s["SleepDisabled"]))
 elif a == ["-g", "custom"]:
     print("Battery Power:"); [print(" %s  %d" % (k, v)) for k, v in s.items() if k != "SleepDisabled"]
     print("AC Power:\\n lowpowermode 0\\n powernap 1")
@@ -242,6 +242,15 @@ def t_dialog():
     ok("approved as the agent finishes: sleep still comes back", landing and m.pm() == m.orig and m.read("s/snapshot.kv") is None, (landing, m.pm()))
     m = Mac("grace_seconds=1"); m.write("deny", "disablesleep"); m.write("unreadable", ""); m.cli("start", "--id", "a"); time.sleep(.5); m.ask("toggle"); time.sleep(1); os.unlink(m.h + "/unreadable")
     ok("no change when the originals could not be read", m.pm() == m.orig, m.pm()); m.cli("restore")
+
+def t_osupdate():
+    m = Mac("grace_seconds=1"); m.write("os", "build=A1"); m.write("sudoers", ""); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); m.cli("done", "--id", "a"); wait(lambda: not m.pid())
+    ok("remembers the macOS build the rule worked on", "rule_build=A1" in m.read("s/config.kv"), m.read("s/config.kv"))
+    os.unlink(m.h + "/sudoers"); m.write("deny", "disablesleep"); m.write("os", "build=B2"); m.cli("start", "--id", "a")
+    ok("rule lost in an update: asks by itself and guards", wait(lambda: m.pm()["SleepDisabled"] == 1), m.pm()); m.write("deny", ""); m.cli("restore"); wait(lambda: not m.pid())
+    m.write("os", "build=C3"); m.write("deny", "disablesleep admin"); m.cli("start", "--id", "a"); ok("declined: says so", wait(lambda: "Admin cancelled" in m.ask("energy"))); m.cli("restore"); wait(lambda: not m.pid())
+    m.write("deny", "disablesleep"); m.cli("start", "--id", "a"); time.sleep(1); ok("and is not asked again", m.pm()["SleepDisabled"] == 0 and "Admin needed" in m.ask("energy"), m.ask("energy")); m.write("deny", ""); m.cli("restore")
+    m = Mac("grace_seconds=1"); m.write("renamed", ""); m.cli("start", "--id", "a"); wait(lambda: m.pm() == GUARD); m.cli("done", "--id", "a"); ok("sleep comes back when pmset renames its line", wait(lambda: not m.pid()) and m.pm() == m.orig, m.pm())
 
 def t_grace():
     m = Mac("grace_seconds=1"); m.cli("run", "--grace", "60", "--", "sleep", "1"); ok("run --grace holds on", not wait(lambda: not m.pid(), 2 / SLOW)); m.cli("start", "--id", "a"); m.cli("done", "--id", "a"); ok("but not for the next agent", wait(lambda: not m.pid(), 5) and m.pm() == m.orig, m.ask("status")); m.cli("restore")

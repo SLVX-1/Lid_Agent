@@ -111,8 +111,8 @@ final class SetupWindow: NSObject, NSWindowDelegate {
         if hooked.contains(where: { $0.id == "codex" }) { lines.append("Codex asks before it runs new hooks: type /hooks in Codex, or open Settings > Hooks in the app, and trust Lid Agent.") }
         for h in broken { lines.append("\(h.name) was skipped: \((h.file as NSString).abbreviatingWithTildeInPath) is not plain JSON or cannot be written.") }
         guard Self.needsAdmin else { lines.append("No administrator access is needed on this Mac."); return finish(lines) }
-        guard let keys = readPmset()?.keys, let cmd = backend.installCommand(keys: PowerKey.allCases.filter(keys.contains)) else {
-            lines.append("Administrator access was not set up: this account or its power settings could not be read."); return finish(lines)
+        guard let cmd = backend.installCommand() else {
+            lines.append("Administrator access was not set up: this account's name cannot be used in a sudo rule."); return finish(lines)
         }
         events.runAsync(cmd) { [self] status, out in
             if status == 0 { lines.append("Sleep control is ready.") }

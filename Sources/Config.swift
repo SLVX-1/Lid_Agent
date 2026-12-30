@@ -82,10 +82,20 @@ func writeKV(_ path: String, _ kv: [String: String]) -> Bool {
     return atomicWrite(path, Data(kv.sorted { $0.key < $1.key }.map { "\($0.key)=\($0.value)\n" }.joined().utf8))
 }
 
+// changes with every macOS update
+let osBuild: String = {
+    #if TESTING
+    if let b = readKV(Paths.home + "/os")?["build"] { return b }
+    #endif
+    var buf = [CChar](repeating: 0, count: 64), size = 64
+    return sysctlbyname("kern.osversion", &buf, &size, nil, 0) == 0 ? String(cString: buf) : ""
+}()
+
 struct Config {
     var efficiency = true, chime = true, efficiencyOnAC = false, setupDone = false
     var grace = 30, cutoff = 20, maxMinutes = 0
     var hosts: Set<String> = []  // already offered hooks
+    var ruleBuild = ""  // macOS build the sudoers rule last worked on
 
     static func load() -> Config {
         let kv = readKV(Paths.config) ?? [:]
@@ -101,6 +111,7 @@ struct Config {
         c.grace = int("grace_seconds", 0...3600, 30)
         c.cutoff = int("low_battery_cutoff", 5...95, 20)
         c.maxMinutes = int("max_session_minutes", 0...10080, 0)
+        c.ruleBuild = kv["rule_build"] ?? ""
         c.hosts = Set((kv["hosts"] ?? "").split(separator: ",").map(String.init))
         return c
     }
@@ -110,7 +121,7 @@ struct Config {
             "efficiency_mode": efficiency ? "1" : "0", "permission_chime": chime ? "1" : "0",
             "efficiency_on_ac": efficiencyOnAC ? "1" : "0", "setup_done": setupDone ? "1" : "0",
             "grace_seconds": "\(grace)", "low_battery_cutoff": "\(cutoff)", "max_session_minutes": "\(maxMinutes)",
-            "hosts": hosts.sorted().joined(separator: ","),
+            "rule_build": ruleBuild, "hosts": hosts.sorted().joined(separator: ","),
         ])
     }
 }

@@ -28,11 +28,13 @@ It has only run on one Mac so far, an M5 MacBook with macOS 27.2. The Intel vers
 
 To update, do the same with the new version. Your settings stay.
 
+A macOS update needs nothing from you. If one removes the password rule below, Lid Agent asks for your password once, the next time an agent starts, and puts it back.
+
 Setup does three things:
 
 - adds hooks to each agent's settings file, after saving a backup
 - links the `lidagent` command into `/usr/local/bin` or `~/.local/bin`
-- adds `/etc/sudoers.d/lidagent`, which lets your account run a few exact `pmset` commands without a password: `disablesleep`, `powernap` and the power mode setting
+- adds `/etc/sudoers.d/lidagent`, which lets your account run a few exact `pmset` commands without a password: `disablesleep`, `powernap`, `proximitywake` and the power mode setting
 
 ## Commands
 

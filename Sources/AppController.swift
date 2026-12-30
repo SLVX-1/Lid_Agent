@@ -245,6 +245,15 @@ final class AppController: NSObject, NSApplicationDelegate {
         usleep(300_000)  // approved a moment ago, its command outlives it; let that land before restoring
     }
 
+    // the rule worked, then macOS was updated: ask once per update, unless setup was never given a password
+    private var updated: Bool { !config.ruleBuild.isEmpty && config.ruleBuild != osBuild }
+
+    private func markRule() {
+        guard config.ruleBuild != osBuild else { return }
+        config.ruleBuild = osBuild
+        config.save()
+    }
+
     // stay open, but stop guarding
     private func standDown() {
         closeDialog()
@@ -271,7 +280,7 @@ final class AppController: NSObject, NSApplicationDelegate {
         }
         let refused = power.apply(want)
         note = refused.isEmpty ? nil : .needed
-        if interactive && !refused.isEmpty { elevate(refused, restoring: false) }
+        if refused.isEmpty { if backend.installed { markRule() } } else if interactive || updated { elevate(refused, restoring: false) }
         updateClamps(onBattery: !b.onAC)
         ui.refresh()
     }
@@ -284,9 +293,10 @@ final class AppController: NSObject, NSApplicationDelegate {
         guard restoring || power.willElevate(writes) else { return }
         elevating = true
         ui.closeMenu()
-        dialog = events.runAsync(backend.elevatedCommand(for: writes)) { [self] status, _ in
+        dialog = events.runAsync(backend.elevatedCommand(for: writes, renewing: updated || backend.installed)) { [self] status, _ in
             elevating = false
             dialog = 0
+            if updated && (phase == .active || phase == .grace) { markRule() }  // answered, not closed by us
             note = status == 0 ? nil : .cancelled
             if restoring { if status == 0 { unlink(Paths.snapshot) } } else { power.didElevate(writes, ok: status == 0) }
             ui.refresh()

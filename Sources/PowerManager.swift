@@ -19,33 +19,38 @@ struct Battery {
                            mAh: kv["mah"].flatMap(Int.init), mV: 12000, mA: -400)
         }
         #endif
-        let service = IOServiceGetMatchingService(0, IOServiceMatching("AppleSmartBattery"))
-        guard service != 0 else { return nil }
-        defer { IOObjectRelease(service) }
-        var props: Unmanaged<CFMutableDictionary>?
-        guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS,
-              let d = props?.takeRetainedValue() as? [String: Any] else { return nil }
+        // The registry has the details but its layout changes between releases, so the public power source fills any gap.
+        let d = registry(), source = powerSource()
+        guard !d.isEmpty || source != nil else { return nil }
         // in BatteryData since macOS 27, top level before
         let nested = d["BatteryData"] as? [String: Any] ?? [:]
         func int(_ k: String) -> Int? { ((d[k] ?? nested[k]) as? NSNumber).map { Int(Int64(bitPattern: $0.uint64Value)) } }
         var b = Battery()
-        b.onAC = (d["ExternalConnected"] as? Bool) ?? true
-        b.charging = (d["IsCharging"] as? Bool) ?? false
+        b.onAC = (d["ExternalConnected"] as? Bool) ?? (source?[kIOPSPowerSourceStateKey] as? String != kIOPSBatteryPowerValue)
+        b.charging = (d["IsCharging"] as? Bool) ?? (source?[kIOPSIsChargingKey] as? Bool) ?? false
         b.mAh = int("AppleRawCurrentCapacity") ?? int("CurrentCapacity").flatMap { (int("MaxCapacity") ?? 0) > 100 ? $0 : nil }
         b.mV = int("Voltage")
         b.mA = int("InstantAmperage").flatMap { $0 == 0 ? nil : $0 } ?? int("Amperage")
-        b.percent = percentage()
+        if let now = source?[kIOPSCurrentCapacityKey] as? Int, let top = source?[kIOPSMaxCapacityKey] as? Int, top > 0 { b.percent = now * 100 / top }
         return b
     }
 
-    private static func percentage() -> Int? {
+    private static func registry() -> [String: Any] {
+        let service = IOServiceGetMatchingService(0, IOServiceMatching("AppleSmartBattery"))
+        guard service != 0 else { return [:] }
+        defer { IOObjectRelease(service) }
+        var props: Unmanaged<CFMutableDictionary>?
+        guard IORegistryEntryCreateCFProperties(service, &props, kCFAllocatorDefault, 0) == KERN_SUCCESS else { return [:] }
+        return props?.takeRetainedValue() as? [String: Any] ?? [:]
+    }
+
+    private static func powerSource() -> [String: Any]? {
         guard let info = IOPSCopyPowerSourcesInfo()?.takeRetainedValue(),
               let list = IOPSCopyPowerSourcesList(info)?.takeRetainedValue() as? [CFTypeRef] else { return nil }
         for ps in list {
             guard let d = IOPSGetPowerSourceDescription(info, ps)?.takeUnretainedValue() as? [String: Any],
-                  d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType,
-                  let cur = d[kIOPSCurrentCapacityKey] as? Int, let top = d[kIOPSMaxCapacityKey] as? Int, top > 0 else { continue }
-            return cur * 100 / top
+                  d[kIOPSTypeKey] as? String == kIOPSInternalBatteryType else { continue }
+            return d
         }
         return nil
     }
@@ -77,6 +82,7 @@ func thermalName(_ t: ProcessInfo.ThermalState) -> String {
     }
 }
 
+// Holds only what pmset listed, so a line it stops printing reads as unknown.
 func readPmset() -> [PowerKey: Int]? {
     #if TESTING
     let tool = ProcessInfo.processInfo.environment["LIDAGENT_TEST_PMSET"]!
@@ -84,8 +90,8 @@ func readPmset() -> [PowerKey: Int]? {
     let tool = "/usr/bin/pmset"
     #endif
     let live = run([tool, "-g"]), custom = run([tool, "-g", "custom"])
-    guard live.status == 0, custom.status == 0 else { return nil }
-    var out: [PowerKey: Int] = [.disablesleep: 0]
+    guard live.status == 0 else { return nil }
+    var out: [PowerKey: Int] = [:]
     func value(_ line: Substring, _ name: String) -> Int? {
         let f = line.split(whereSeparator: \.isWhitespace)
         return f.count >= 2 && f[0] == name ? Int(f[1]) : nil
@@ -129,7 +135,8 @@ final class PowerManager {
     }
 
     func begin(_ b: Battery) {
-        guard snapshot == nil, let now = readPmset() else { return }
+        guard snapshot == nil, let listed = readPmset() else { return }
+        let now = listed.merging([.disablesleep: 0]) { old, _ in old }  // not listed until it was first used
         current = now
         // left by a crash, so still the true originals
         snapshot = Snapshot.load() ?? Snapshot()

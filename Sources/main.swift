@@ -183,7 +183,7 @@ func restore() -> Bool {
     guard let l = lock(Paths.appLock, wait: 5) else { print("Lid Agent is still running and did not stop."); return false }
     defer { close(l) }
     var failed = PowerManager.restore()
-    if !failed.isEmpty, run(backend.elevatedCommand(for: failed)).status == 0 { unlink(Paths.snapshot); failed = [] }
+    if !failed.isEmpty, run(backend.elevatedCommand(for: failed, renewing: false)).status == 0 { unlink(Paths.snapshot); failed = [] }
     guard failed.isEmpty else {
         print("Could not restore: " + failed.map { "\($0.key.rawValue)=\($0.value)" }.joined(separator: " ") + ". Administrator access is needed; run lidagent restore again.")
         return false
